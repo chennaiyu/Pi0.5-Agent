@@ -1,0 +1,7 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>pi05_agent_navigation</name><version>0.1.0</version>
+  <description>Navigation and search planning adapters.</description>
+  <maintainer email="robotics@example.com">robotics</maintainer><license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend><depend>pi05_agent_core</depend>
+</package>

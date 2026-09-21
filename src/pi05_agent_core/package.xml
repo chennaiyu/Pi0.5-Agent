@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>pi05_agent_core</name>
+  <version>0.1.0</version>
+  <description>ROS-independent domain and ports for robot search.</description>
+  <maintainer email="robotics@example.com">robotics</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>python3</exec_depend>
+</package>

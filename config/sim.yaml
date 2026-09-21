@@ -1,0 +1,17 @@
+# Simulation defaults. Replace provider names after the simulator is selected.
+mode: sim
+world_frame: map
+base_frame: base_link
+camera_topic: /camera/color/image_raw
+camera_info_topic: /camera/color/camera_info
+navigation:
+  action_name: /navigate_to_pose
+  timeout_s: 60.0
+search:
+  max_candidates: 20
+  min_confidence: 0.75
+  max_navigation_attempts: 2
+runtime:
+  pi05_enabled: false
+  inference_timeout_s: 2.0
+  allow_manipulation: false

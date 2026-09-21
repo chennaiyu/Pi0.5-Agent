@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>pi05_agent_bringup</name><version>0.1.0</version>
+  <description>Simulation and hardware launch/configuration.</description>
+  <maintainer email="robotics@example.com">robotics</maintainer><license>Apache-2.0</license>
+  <buildtool_depend>ament_python</buildtool_depend>
+  <exec_depend>pi05_agent_application</exec_depend><exec_depend>pi05_agent_navigation</exec_depend>
+  <exec_depend>pi05_agent_perception</exec_depend>
+</package>

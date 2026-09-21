@@ -1,0 +1,15 @@
+string task_id
+string natural_language_goal
+string target_hint_json
+builtin_interfaces/Duration timeout
+---
+bool success
+string reason_code
+string[] observation_ids
+string result_json
+---
+string state
+float32 progress
+string current_location
+uint32 attempts
+string detail
