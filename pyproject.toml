@@ -11,10 +11,24 @@ dependencies = []
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-cov>=5"]
-dev = ["ruff>=0.6", "mypy>=1.11"]
+dev = ["ruff>=0.6", "mypy>=1.11", "types-PyYAML>=6.0"]
+sim = [
+    "mujoco>=3.2",
+    "numpy>=1.26",
+    "PyYAML>=6.0",
+    "imageio[ffmpeg]>=2.34",
+    "Pillow>=10.0",
+]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = [
+    ".",
+    "src/pi05_agent_core",
+    "src/pi05_agent_application",
+    "src/pi05_agent_navigation",
+    "src/pi05_agent_perception",
+    "src/pi05_agent_sim",
+]
 testpaths = ["tests"]
 
 [tool.ruff]
@@ -22,6 +36,23 @@ line-length = 100
 target-version = "py310"
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 strict = true
-packages = ["pi05_agent"]
+mypy_path = [
+    "src/pi05_agent_core",
+    "src/pi05_agent_application",
+    "src/pi05_agent_navigation",
+    "src/pi05_agent_perception",
+    "src/pi05_agent_sim",
+]
+packages = [
+    "pi05_agent_core",
+    "pi05_agent_application",
+    "pi05_agent_navigation",
+    "pi05_agent_perception",
+    "pi05_agent_sim",
+]
+
+[[tool.mypy.overrides]]
+module = ["mujoco", "mujoco.*", "imageio", "imageio.*", "PIL", "PIL.*", "ultralytics", "ultralytics.*"]
+ignore_missing_imports = true

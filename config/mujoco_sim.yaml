@@ -1,0 +1,53 @@
+# MuJoCo local closed-loop simulation configuration (Route A).
+mode: mujoco_sim
+world_frame: map
+
+camera:
+  width: 320
+  height: 240
+  scan_pan_angles: [0.0, -0.35, 0.35]
+
+robot:
+  max_linear_speed_mps: 0.90
+  max_angular_speed_rps: 1.80
+
+search:
+  max_candidates: 10
+  min_confidence: 0.75
+  min_consistent_frames: 2
+  max_position_drift_m: 0.25
+  max_navigation_attempts: 2
+  timeout_s: 120.0
+
+perception:
+  detector: rgbd  # rgbd | vlm | yolo
+  enable_shape_filter: true
+  min_pixels: 70
+  max_range_m: 3.2
+  llm_model: gpt-4o-mini
+  vlm_model: gpt-4o-mini
+  yolo_model: yolov8s-worldv2.pt
+
+# Room observation waypoints in map frame (x, y in meters, yaw in radians)
+# Living room has a red book distractor next to the blue bottle; kitchen has the red cup.
+waypoints:
+  - candidate_id: living_room_table
+    zone: living_room
+    x: 1.55
+    y: -1.85
+    yaw: -0.50
+  - candidate_id: kitchen_table
+    zone: kitchen
+    x: 1.55
+    y: 1.85
+    yaw: 0.50
+  - candidate_id: study_desk
+    zone: study
+    x: -1.55
+    y: 1.85
+    yaw: 2.64
+  - candidate_id: bedroom_table
+    zone: bedroom
+    x: -1.55
+    y: -1.85
+    yaw: -2.64

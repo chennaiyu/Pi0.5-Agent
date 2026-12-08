@@ -5,8 +5,27 @@ ROS 2 + pi0.5 robot autonomy baseline for a mobile dual-arm robot. Phase 1 focus
 ## Target baseline
 
 - ROS 2 Humble or Jazzy; Ubuntu 22.04/24.04 according to the selected distribution.
-- Simulation first with Gazebo Harmonic/Ignition-compatible adapters, then hardware deployment.
+- Simulation first with MuJoCo (local closed-loop visual search) or Gazebo Harmonic/Ignition-compatible adapters, then hardware deployment.
 - Python orchestration and typed ROS 2 interfaces; hardware-specific drivers remain replaceable.
 - Local pi0.5 inference through an adapter. Training/fine-tuning is off the critical runtime path.
+
+## Quick start: Local MuJoCo closed-loop simulation (Windows/Linux, no GPU required)
+
+```bash
+# 1. Create environment & install simulation + test dependencies
+uv venv --python 3.12 .venv
+uv pip install --python .venv/Scripts/python.exe mujoco numpy PyYAML imageio imageio-ffmpeg Pillow pytest ruff mypy types-PyYAML
+
+# 2. Run unit + MuJoCo closed-loop tests
+.venv/Scripts/python.exe -m pytest -v
+
+# 3. Run natural-language visual search in MuJoCo and save side-by-side video
+.venv/Scripts/python.exe scripts/run_mujoco_demo.py --goal "去厨房找红色杯子" --record output/red_cup.mp4
+
+# 4. Or launch interactive 3D MuJoCo viewer
+.venv/Scripts/python.exe scripts/run_mujoco_demo.py --goal "find the green apple" --viewer
+```
+
+Optional LLM/VLM adapters: set `OPENAI_API_KEY` (and optionally `OPENAI_BASE_URL`) then pass `--use-llm` and/or `--use-vlm`. If unconfigured or unreachable, the agent deterministically falls back to the local rule-based parser and RGB-D detector.
 
 See `docs/` for requirements, architecture, interface contracts, decisions, and delivery plan.

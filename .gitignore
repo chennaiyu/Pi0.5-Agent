@@ -10,3 +10,7 @@ build/
 *.bag
 *.db3
 .env
+output/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

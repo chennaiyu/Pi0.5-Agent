@@ -1,5 +1,5 @@
+from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import Sequence
 
 from pi05_agent_core.domain import SearchCandidate, TargetObservation, TargetSpec
 

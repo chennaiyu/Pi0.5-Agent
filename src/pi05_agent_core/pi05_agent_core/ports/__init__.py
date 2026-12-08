@@ -1,3 +1,23 @@
-from .ports import EventSink, GoalParser, NavigationPort, SearchPlanner, VisionPort
+from .ports import (
+    EventSink,
+    FeedbackSink,
+    GoalParser,
+    IntentClassifier,
+    ManipulationPort,
+    NavigationPort,
+    SearchPlanner,
+    VisionPort,
+    WorldMemoryPort,
+)
 
-__all__ = ["EventSink", "GoalParser", "NavigationPort", "SearchPlanner", "VisionPort"]
+__all__ = [
+    "EventSink",
+    "FeedbackSink",
+    "GoalParser",
+    "IntentClassifier",
+    "ManipulationPort",
+    "NavigationPort",
+    "SearchPlanner",
+    "VisionPort",
+    "WorldMemoryPort",
+]

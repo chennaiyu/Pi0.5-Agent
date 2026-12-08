@@ -1,15 +1,29 @@
 from .models import (
+    AgentCapabilities,
     ReasonCode,
+    SafetyPolicy,
     SearchCandidate,
     TargetObservation,
     TargetSpec,
     TaskEvent,
+    TaskFeedback,
     TaskRequest,
     TaskResult,
     TaskState,
+    TaskType,
 )
 
 __all__ = [
-    "ReasonCode", "SearchCandidate", "TargetObservation", "TargetSpec",
-    "TaskEvent", "TaskRequest", "TaskResult", "TaskState",
+    "AgentCapabilities",
+    "ReasonCode",
+    "SafetyPolicy",
+    "SearchCandidate",
+    "TargetObservation",
+    "TargetSpec",
+    "TaskEvent",
+    "TaskFeedback",
+    "TaskRequest",
+    "TaskResult",
+    "TaskState",
+    "TaskType",
 ]

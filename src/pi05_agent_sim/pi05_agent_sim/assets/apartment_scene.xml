@@ -1,0 +1,138 @@
+<mujoco model="pi05_apartment_search">
+  <compiler angle="radian" coordinate="local"/>
+  <option timestep="0.01" gravity="0 0 -9.81"/>
+
+  <visual>
+    <global offwidth="640" offheight="480"/>
+    <headlight diffuse="0.72 0.72 0.72" ambient="0.35 0.35 0.35" specular="0.15 0.15 0.15"/>
+    <rgba haze="0.15 0.18 0.22 1"/>
+  </visual>
+
+  <asset>
+    <texture name="floor_tex" type="2d" builtin="checker" width="512" height="512"
+             rgb1="0.72 0.74 0.76" rgb2="0.65 0.67 0.69"/>
+    <material name="floor_mat" texture="floor_tex" texrepeat="9 9" reflectance="0.05"/>
+    <material name="wall_mat" rgba="0.83 0.83 0.81 1" roughness="0.9"/>
+    <material name="table_mat" rgba="0.46 0.41 0.37 1" roughness="0.8"/>
+    <material name="robot_body_mat" rgba="0.22 0.24 0.28 1" roughness="0.5"/>
+    <material name="robot_accent_mat" rgba="0.40 0.43 0.48 1" roughness="0.4"/>
+    <material name="robot_arm_mat" rgba="0.62 0.65 0.68 1" roughness="0.4"/>
+    <material name="red_cup_mat" rgba="0.92 0.10 0.10 1" roughness="0.3"/>
+    <material name="red_book_mat" rgba="0.90 0.12 0.12 1" roughness="0.5"/>
+    <material name="blue_bottle_mat" rgba="0.08 0.30 0.94 1" roughness="0.25"/>
+    <material name="green_apple_mat" rgba="0.10 0.84 0.20 1" roughness="0.3"/>
+    <material name="yellow_box_mat" rgba="0.96 0.84 0.06 1" roughness="0.35"/>
+  </asset>
+
+  <worldbody>
+    <light name="ceiling_main" pos="0 0 5.5" dir="0 0 -1" diffuse="0.85 0.85 0.85" castshadow="false"/>
+    <light name="ceiling_k" pos="2.5 2.5 4.0" dir="0 0 -1" diffuse="0.35 0.35 0.35" castshadow="false"/>
+    <light name="ceiling_l" pos="2.5 -2.5 4.0" dir="0 0 -1" diffuse="0.35 0.35 0.35" castshadow="false"/>
+    <light name="ceiling_s" pos="-2.5 2.5 4.0" dir="0 0 -1" diffuse="0.35 0.35 0.35" castshadow="false"/>
+    <light name="ceiling_b" pos="-2.5 -2.5 4.0" dir="0 0 -1" diffuse="0.35 0.35 0.35" castshadow="false"/>
+
+    <!-- Overhead camera for video recording and visualization -->
+    <camera name="birdseye_cam" pos="0 -6.4 7.6" xyaxes="1 0 0 0 0.76 0.65" fovy="52"/>
+
+    <!-- Floor -->
+    <geom name="floor" type="plane" size="4.5 4.5 0.1" material="floor_mat"/>
+
+    <!-- Outer perimeter walls -->
+    <geom name="wall_north" type="box" pos="0 4.2 0.7" size="4.3 0.08 0.7" material="wall_mat"/>
+    <geom name="wall_south" type="box" pos="0 -4.2 0.7" size="4.3 0.08 0.7" material="wall_mat"/>
+    <geom name="wall_east" type="box" pos="4.2 0 0.7" size="0.08 4.3 0.7" material="wall_mat"/>
+    <geom name="wall_west" type="box" pos="-4.2 0 0.7" size="0.08 4.3 0.7" material="wall_mat"/>
+
+    <!-- Interior room dividers with wide central corridor for navigation -->
+    <geom name="div_north" type="box" pos="0 2.9 0.65" size="0.06 1.3 0.65" material="wall_mat"/>
+    <geom name="div_south" type="box" pos="0 -2.9 0.65" size="0.06 1.3 0.65" material="wall_mat"/>
+    <geom name="div_east" type="box" pos="2.9 0 0.65" size="1.3 0.06 0.65" material="wall_mat"/>
+    <geom name="div_west" type="box" pos="-2.9 0 0.65" size="1.3 0.06 0.65" material="wall_mat"/>
+
+    <!-- Kitchen (NE: x > 0, y > 0) -->
+    <body name="kitchen_table" pos="2.8 2.6 0">
+      <geom name="kitchen_top" type="box" pos="0 0 0.67" size="0.52 0.36 0.03" material="table_mat"/>
+      <geom name="kitchen_leg1" type="box" pos="-0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="kitchen_leg2" type="box" pos="0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="kitchen_leg3" type="box" pos="-0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="kitchen_leg4" type="box" pos="0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+    </body>
+    <body name="red_cup" pos="2.65 2.45 0.79">
+      <geom name="red_cup_geom" type="cylinder" size="0.068 0.09" material="red_cup_mat"/>
+    </body>
+
+    <!-- Living Room (SE: x > 0, y < 0) -->
+    <body name="living_room_table" pos="2.8 -2.6 0">
+      <geom name="living_top" type="box" pos="0 0 0.67" size="0.52 0.36 0.03" material="table_mat"/>
+      <geom name="living_leg1" type="box" pos="-0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="living_leg2" type="box" pos="0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="living_leg3" type="box" pos="-0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="living_leg4" type="box" pos="0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+    </body>
+    <body name="blue_bottle" pos="2.55 -2.68 0.83">
+      <geom name="blue_bottle_geom" type="cylinder" size="0.058 0.13" material="blue_bottle_mat"/>
+    </body>
+    <!-- Same-color distractor: flat red book to test shape/semantic rejection vs red_cup -->
+    <body name="red_book" pos="2.74 -2.36 0.722">
+      <geom name="red_book_geom" type="box" size="0.13 0.10 0.022" material="red_book_mat"/>
+    </body>
+
+    <!-- Study (NW: x < 0, y > 0) -->
+    <body name="study_desk" pos="-2.8 2.6 0">
+      <geom name="study_top" type="box" pos="0 0 0.67" size="0.52 0.36 0.03" material="table_mat"/>
+      <geom name="study_leg1" type="box" pos="-0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="study_leg2" type="box" pos="0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="study_leg3" type="box" pos="-0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="study_leg4" type="box" pos="0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+    </body>
+    <body name="green_apple" pos="-2.65 2.45 0.785">
+      <geom name="green_apple_geom" type="sphere" size="0.085" material="green_apple_mat"/>
+    </body>
+
+    <!-- Bedroom (SW: x < 0, y < 0) -->
+    <body name="bedroom_table" pos="-2.8 -2.6 0">
+      <geom name="bedroom_top" type="box" pos="0 0 0.67" size="0.52 0.36 0.03" material="table_mat"/>
+      <geom name="bedroom_leg1" type="box" pos="-0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="bedroom_leg2" type="box" pos="0.44 -0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="bedroom_leg3" type="box" pos="-0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+      <geom name="bedroom_leg4" type="box" pos="0.44 0.28 0.32" size="0.04 0.04 0.32" material="table_mat"/>
+    </body>
+    <body name="yellow_box" pos="-2.65 -2.45 0.79">
+      <geom name="yellow_box_geom" type="box" size="0.09 0.09 0.09" material="yellow_box_mat"/>
+    </body>
+
+    <!-- Mobile Dual-Arm Robot (Phase 1: arms locked in safe stowed pose) -->
+    <body name="robot_base" pos="0 0 0">
+      <joint name="base_x" type="slide" axis="1 0 0" range="-3.7 3.7" damping="18"/>
+      <joint name="base_y" type="slide" axis="0 1 0" range="-3.7 3.7" damping="18"/>
+      <joint name="base_yaw" type="hinge" axis="0 0 1" damping="6"/>
+
+      <!-- Wheeled base chassis -->
+      <geom name="chassis" type="cylinder" pos="0 0 0.14" size="0.26 0.12" material="robot_body_mat" mass="25"/>
+      <geom name="front_bumper" type="box" pos="0.24 0 0.14" size="0.04 0.14 0.05" material="robot_accent_mat"/>
+      <geom name="torso" type="box" pos="-0.02 0 0.66" size="0.11 0.16 0.40" material="robot_body_mat" mass="10"/>
+
+      <!-- Stowed Dual Arms (visual & collision placeholder for Phase 2 manipulation) -->
+      <geom name="left_upper_arm" type="capsule" fromto="0.0 0.20 0.92 0.10 0.24 0.64" size="0.04" material="robot_arm_mat"/>
+      <geom name="left_forearm" type="capsule" fromto="0.10 0.24 0.64 0.22 0.20 0.56" size="0.032" material="robot_accent_mat"/>
+      <geom name="right_upper_arm" type="capsule" fromto="0.0 -0.20 0.92 0.10 -0.24 0.64" size="0.04" material="robot_arm_mat"/>
+      <geom name="right_forearm" type="capsule" fromto="0.10 -0.24 0.64 0.22 -0.20 0.56" size="0.032" material="robot_accent_mat"/>
+
+      <!-- Panning Sensor Head with RGB-D Camera -->
+      <body name="robot_head" pos="0.06 0 1.18">
+        <joint name="head_pan" type="hinge" axis="0 0 1" range="-0.9 0.9" damping="2"/>
+        <geom name="head_box" type="box" pos="0 0 0" size="0.09 0.11 0.07" material="robot_accent_mat" mass="1.5"/>
+        <geom name="camera_visor" type="box" pos="0.09 0 0.01" size="0.015 0.07 0.025" material="robot_body_mat"/>
+        <!-- Camera looks along +X pitched 20 degrees downward -->
+        <camera name="head_cam" pos="0.11 0 0.02" xyaxes="0 -1 0 0.342 0 0.940" fovy="58"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <position name="act_base_x" joint="base_x" kp="220" forcerange="-180 180"/>
+    <position name="act_base_y" joint="base_y" kp="220" forcerange="-180 180"/>
+    <position name="act_base_yaw" joint="base_yaw" kp="60" forcerange="-60 60"/>
+    <position name="act_head_pan" joint="head_pan" kp="20" forcerange="-15 15"/>
+  </actuator>
+</mujoco>
