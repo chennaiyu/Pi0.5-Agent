@@ -1,8 +1,8 @@
-# 当前接口与可实现任务清单
+# 当前接口、RUA 工具与可实现任务清单
 
 ## 一、核心端口接口（`pi05_agent_core.ports`）
 
-所有核心端口保持纯 Python、与 ROS 2 和具体模拟器解耦：
+所有核心端口保持纯 Python、与 ROS 2、仿真器和具体模型运行时完全解耦：
 
 | 接口 | 职责 | 当前实现 |
 | --- | --- | --- |
@@ -10,25 +10,40 @@
 | `IntentClassifier` | 自然语言 → `TaskType` 意图路由 | `RuleBasedIntentClassifier` |
 | `SearchPlanner` | `TargetSpec` → 优先级排序并去重的候选路点 | `WaypointSearchPlanner` |
 | `NavigationPort` | 驱动机器人底盘移动到指定路点 | `MuJoCoNavigationAdapter`、`Nav2NavigationAdapter`（ROS 2 占位） |
-| `VisionPort` | 视觉扫描、检测与多帧验证 → `TargetObservation` | `MuJoCoVisionAdapter`（可插拔 `rgbd` / `vlm` / `yolo` 检测器） |
-| `ManipulationPort` | Phase 2 抓取/操作执行接口（受 `SafetyPolicy` 门控） | `MuJoCoManipulationAdapter`（预抓取对准，后续可换真 IK / pi0.5） |
-| `WorldMemoryPort` | 短期空间记忆（区域 + 3D 坐标 + TTL 过期） | `InMemoryWorldModel` |
-| `EventSink` | 状态机迁移审计日志（`TaskEvent`） | `ConsoleAuditSink` |
-| `FeedbackSink` | 实时进度反馈（对齐 ROS 2 `FindObject.action` Feedback） | `ConsoleFeedbackSink` |
+| `VisionPort` | 视觉扫描、3D 几何/语义检测与多帧验证 → `TargetObservation` | `MuJoCoVisionAdapter`（可插拔 `rgbd` / `vlm` / `yolo`） |
+| `WorldMemoryPort` | 动态空间记忆与 3D 场景图（含衰减与 `invalidate`） | `InMemoryWorldModel`、`DynamicSceneGraph` |
+| `SkillPort` | **通用可插拔技能接口**（替代单一 `pick`，支持拿放/铰接/VLA） | `MuJoCoPickSkill`、`MuJoCoPlaceSkill`、`RemoteVLASkillAdapter` |
+| `ManipulationPort` | Phase 2 抓取接口（兼容旧用例，受 `SafetyPolicy` 门控） | `MuJoCoManipulationAdapter` |
+| `RUAPolicyPort` | 高层 RUA ReAct 工具决策策略 | `DeterministicRUAPolicy`、`OpenAICompatibleRUAPolicy` |
+| `EventSink` / `FeedbackSink` | 审计状态事件（`TaskEvent`）与实时进度（`TaskFeedback`） | `ConsoleAuditSink`、`ConsoleFeedbackSink`（经 `TaskTelemetryEmitter` 统一发射） |
 
-## 二、ROS 2 接口契约（`pi05_agent_msgs`）
+## 二、RUA Robot Harness 暴露的标准工具（`RobotToolRegistry`）
 
-- Action：`FindObject.action`（Goal / Result / Feedback）
-- Messages：`TargetObservation.msg`、`TaskEvent.msg`
-- Services：`GetCapabilities.srv`（对应 `AgentOrchestrator.get_capabilities()`）、`CancelTask.srv`（对应 `AgentOrchestrator.cancel_task()`）
+全部支持导出 OpenAI / Qwen / DeepSeek 原生 Function Calling JSON Schema（`ToolSpec.to_openai_tool()`）：
 
-## 三、当前可实现的 4 类任务（通过 `AgentOrchestrator` 自动路由）
+1. `list_zones` — 列出可达区域路点（按 `location_hint` 优先排序）
+2. `scene_summary` — 读取当前动态 3D 场景图摘要（位置、持握状态、物体与关系边）
+3. `memory_query` — 查询空间记忆与衰减置信度
+4. `memory_invalidate` — 现场复核发现物体不在原位时作废过期记忆
+5. `nav_goto` — 受 `allow_navigation` 门控的底盘导航
+6. `vision_scan` — 机载 RGB-D 3D 点云校验 + 2 帧时空一致性扫描
+7. `execute_skill` — 受 `allow_manipulation` 与符号前置条件门控的通用技能调用（`pick`、`place` 及远端 VLA 技能）
+8. `manip_pick` — 向后兼容的单目标抓取工具
 
-1. **视觉寻物（`FIND_OBJECT`）**：如 `"找红色杯子"`、`"去书房找绿苹果"`
-   - 支持空间记忆加速（先去记忆位置现场复核）、同色干扰物 3D 形状过滤、2 帧时空一致性确认。
-2. **定点导航（`NAVIGATE_TO_ZONE`）**：如 `"去书房"`、`"go to kitchen"`
-   - 解析目标区域并直接驱动底盘安全到达对应房间路点。
-3. **场景巡检盘点（`INSPECT_SCENE`）**：如 `"盘点一下家里有什么东西"`、`"inspect kitchen"`
-   - 巡检全屋或指定房间，识别所有已知物体、输出带 3D 坐标的物品清单，并自动写入空间记忆供后续任务复用。
-4. **安全门控抓取（`PICK_OBJECT`）**：如 `"帮我拿红色杯子"`、`"pick up the green apple"`
-   - 默认 `SafetyPolicy.allow_manipulation=False`，会确定性返回 `CAPABILITY_DISABLED` 拦截机械臂动作；显式开启 `--allow-manipulation` 后，先完成视觉定位与多帧验证，再执行预抓取对准与仿真抓取。
+## 三、Client-Server 推理协议（`pi05_agent_runtime`）
+
+- `GET /health`：返回模型元信息（`backend`、`model_name`、`device`、`action_horizon`）
+- `POST /v1/vla/act`：接收 `VLAActionRequest`（子指令 + Base64 图像 + 本体/目标位姿），返回 `VLAActionResponse`（连续 `action_chunk` + 置信度 + 耗时）
+- 客户端 `RemoteRuntimeClient` & `RemoteVLASkillAdapter` 内置超时与确定性降级。
+
+## 四、当前可实现的 5 类核心任务
+
+1. **视觉寻物（`FIND_OBJECT`）**：支持空间记忆引导、同色干扰物 3D 形状拒识、2 帧时空一致性确认与冲突记忆作废恢复。
+2. **定点导航（`NAVIGATE_TO_ZONE`）**：自然语言指定目标房间并安全抵达。
+3. **全屋 / 单间巡检盘点（`INSPECT_SCENE`）**：巡检房间并把所有验证物体写入动态 3D 场景图。
+4. **安全门控抓取（`PICK_OBJECT`）**：默认 `allow_manipulation=False` 拦截返回 `CAPABILITY_DISABLED`；开启后定位并执行抓取。
+5. **跨房间拿放与多步复合任务（RUA 模式）**：如 `"去厨房拿红杯子放到书房"`、`"去厨房找红杯子，然后去书房把绿苹果抓起来"`，通过 `DynamicSceneGraph` + `SkillRegistry` 端到端闭环执行。
+
+---
+
+- 返回总目录：[docs/README.md](../README.md) · 论文规划：[05_paper_proposal_draft.md](../research/05_paper_proposal_draft.md)

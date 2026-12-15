@@ -8,12 +8,12 @@
 
 | Benchmark | 官方入口 / 组织 | 物理引擎 | 核心任务与特色 | 算力门槛 | 与本项目的契合度 |
 | --- | --- | --- | --- | --- | --- |
-| **LIBERO & LIBERO-Pro 2.0** | `Lifelong-Robot-Learning/LIBERO`、`Zxy-MLlab/LIBERO-PRO`、`LIBERO-Pro-Team/LIBERO-Pro2.0` | **MuJoCo** (robosuite) | 桌面多任务与长程操作（Spatial/Object/Goal/Long）；**LIBERO-Pro 2.0 新增 42 种静/动态扰动**（光照变化、相机掉帧、干扰物、运行时改指令） | **低**（单卡 T4/3060 可跑评估） | ★★★★★ **首选主榜**：开源 VLA（SmolVLA/OpenVLA/$\pi_0$）与 RUA（OpenRUA/Fast-RUA/SpecRUA）权重最全，扰动评测直击我们“3D自检+失败恢复”创新点 |
-| **RoboCasa** (`RoboCasa365`) | `robocasa/robocasa` | **MuJoCo** (robosuite) | 大规模程序化生成家庭厨房环境，专注**移动操作与长程复合任务**（开柜/抽屉、拿放、多区域协作） | **中**（单卡 3060/4090） | ★★★★★ **移动操作扩展首选**：同为 MuJoCo 栈，天然验证动态 3D 场景图记忆与 `SkillRegistry` 泛化 |
-| **RoboTwin 2.0** | `RoboTwin-Platform/RoboTwin` | SAPIEN | 专注**双臂协作操作（Bimanual Manipulation）**与强领域随机化 | 中（推荐 Linux + 独立 GPU） | ★★★★☆ 贴合本项目双臂定位，且 `SpecRUA` 在上面有现成对比数据 |
-| **RoboDojo** | `RoboDojo-Benchmark/RoboDojo` | Isaac Sim | 42 仿真 + 18 真机任务，显式划分 **Generalization / Memory / Precision / Long-Horizon / Open-Vocab** 五大维度 | **高**（需 Isaac Sim + 较高显存） | ★★★★☆ `uni-robot-agent` 主刷榜单，若后续有云端 4090/A100 强烈建议补充对比 |
-| **ManiSkill3** | `haosulab/ManiSkill` | SAPIEN / PhysX | GPU 超大规模并行仿真（上万 FPS），支持精细铰接物体与强化学习 | 中（需 CUDA GPU） | ★★★☆☆ 适合后续做 RL 策略微调或快速大规模评测 |
-| **SIMPLEREnv** | `simpler-env/SimplerEnv` | SAPIEN / ManiSkill3 | 专注 **Real-to-Sim 评估**（Google Robot / WidowX），验证仿真分数与真机相关性 | 中（单卡可跑） | ★★★☆☆ 适合作为纯 VLA Baseline 的跨环境一致性对照 |
+| **LIBERO & LIBERO-Pro 2.0** | [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO)、[LIBERO-PRO](https://github.com/Zxy-MLlab/LIBERO-PRO)、[LIBERO-X](https://arxiv.org/abs/2602.06556) | **MuJoCo** (robosuite) | 桌面多任务与长程操作（Spatial/Object/Goal/Long）；**LIBERO-Pro 2.0 新增 42 种静/动态扰动**（光照变化、相机掉帧、干扰物、运行时改指令） | **低**（单卡 T4/3060 可跑评估） | ★★★★★ **首选主榜**：开源 VLA（[SmolVLA](https://arxiv.org/abs/2506.01844)/[OpenVLA](https://arxiv.org/abs/2406.09246)/[$\pi_0$](https://arxiv.org/abs/2410.24164)）与 RUA（[OpenRUA](https://arxiv.org/abs/2610.02459)/Fast-RUA/SpecRUA）权重最全，扰动评测直击我们“共形自检+失败恢复”创新点 |
+| **RoboCasa** (`RoboCasa365`) | [robocasa/robocasa](https://github.com/robocasa/robocasa) | **MuJoCo** (robosuite) | 大规模程序化生成家庭厨房环境，专注**移动操作与长程复合任务**（开柜/抽屉、拿放、多区域协作） | **中**（单卡 3060/4090） | ★★★★★ **移动操作扩展首选**：同为 MuJoCo 栈，天然验证动态 3D 场景图记忆与 `SkillRegistry` 泛化 |
+| **RoboTwin 2.0** | [RoboTwin-Platform/RoboTwin](https://github.com/RoboTwin-Platform/RoboTwin) | SAPIEN | 专注**双臂协作操作（Bimanual Manipulation）**与强领域随机化 | 中（推荐 Linux + 独立 GPU） | ★★★★☆ 贴合本项目双臂定位，且 `SpecRUA` 在上面有现成对比数据 |
+| **RoboDojo** | [RoboDojo-Benchmark/RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo) | Isaac Sim | 42 仿真 + 18 真机任务，显式划分 **Generalization / Memory / Precision / Long-Horizon / Open-Vocab** 五大维度 | **高**（需 Isaac Sim + 较高显存） | ★★★★☆ [uni-robot-agent](https://arxiv.org/abs/2611.01560) 主刷榜单，若后续有云端 4090/A100 强烈建议补充对比 |
+| **ManiSkill3** | [haosulab/ManiSkill](https://github.com/haosulab/ManiSkill) | SAPIEN / PhysX | GPU 超大规模并行仿真（上万 FPS），支持精细铰接物体与强化学习 | 中（需 CUDA GPU） | ★★★☆☆ 适合后续做 RL 策略微调或快速大规模评测 |
+| **SIMPLEREnv** | [simpler-env/SimplerEnv](https://github.com/simpler-env/SimplerEnv) | SAPIEN / ManiSkill3 | 专注 **Real-to-Sim 评估**（Google Robot / WidowX），验证仿真分数与真机相关性 | 中（单卡可跑） | ★★★☆☆ 适合作为纯 VLA Baseline 的跨环境一致性对照 |
 
 ---
 

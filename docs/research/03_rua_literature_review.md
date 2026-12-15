@@ -8,8 +8,8 @@
 
 | 论文 / 框架 | 发布时间 & 机构 | 核心方法 | 评测基准 | 主要短板 / 槽点 |
 | --- | --- | --- | --- | --- |
-| **OpenRUA** (`arXiv:2610.02459`) | 2026.10.01 · UCL & CMU | 零抽象 Harness：Coding Agent 直连 ROS 2 终端与文档，“写代码做控制 + 文件 I/O 读感知” | CaP-Bench、LIBERO-PRO | ① 强依赖闭源顶级模型；② 遇异常反复 debug 烧光轮数预算；③ 难以高频实时闭环；④ 实机直接执行生成代码风险高 |
-| **uni-robot-agent** (`arXiv:2611.01560`) | 2026.11.02 · 清华 & UC Berkeley (BAIR) | 5 层模块化统一 Harness（Motion/Perception/Skills/Episode Control + Adapters），赋能开源模型（如 Qwen） | RoboDojo、LIBERO、RoboCasa、ManiSkill、19 项真机任务 | ① 强依赖预定义技能库，毫米级精细/强接触操作弱；② 长程任务易误差累积；③ 缺少动态空间记忆与 3D 抗干扰自检 |
+| **[OpenRUA](https://arxiv.org/abs/2610.02459)** (`arXiv:2610.02459`) | 2026.10.01 · UCL & CMU | 零抽象 Harness：Coding Agent 直连 ROS 2 终端与文档，“写代码做控制 + 文件 I/O 读感知” | CaP-Bench、[LIBERO-PRO](https://github.com/Zxy-MLlab/LIBERO-PRO) | ① 强依赖闭源顶级模型；② 遇异常反复 debug 烧光轮数预算；③ 难以高频实时闭环；④ 实机直接执行生成代码风险高 |
+| **[uni-robot-agent](https://arxiv.org/abs/2611.01560)** (`arXiv:2611.01560`) | 2026.11.02 · 清华 & UC Berkeley (BAIR) | 5 层模块化统一 Harness（Motion/Perception/Skills/Episode Control + Adapters），赋能开源模型（如 Qwen） | [RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo)、[LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO)、[RoboCasa](https://github.com/robocasa/robocasa)、[ManiSkill](https://github.com/haosulab/ManiSkill) | ① 强依赖预定义技能库，毫米级精细/强接触操作弱；② 长程任务易误差累积；③ 缺少动态空间记忆与 3D 抗干扰自检 |
 | **Fast-RUA** | 2026.12.03 | 专用 **3D 感知工具**卸载几何计算 + 精简推理 SFT + 仿真 RL 后训练，决策延迟压至 **< 1s** | LIBERO（88.76% SR）、真机长程 | ① 需额外 SFT + RL 训练成本；② 偏单工作台操作，缺少跨房间动态记忆失效与 VLA 恢复闭环 |
 | **SpecRUA / FlashRUA** | 2026.12.10 | `SpecRUA`：只读工具推测 + 阶段间动作推测（延迟 -19%，Token -20.3%）；`FlashRUA`：异步 1-token 视觉终止（3.15× 加速） | LIBERO-Pro、RoboTwin | 聚焦纯系统加速，未解决视觉干扰物误报、动态环境记忆过期、抓取失败诊断恢复问题 |
 | **Unified-RUA** | 2026.12.11 · 华南理工 & 港中大 & 武大 | 4B 冻结头部 VLM 内通过专用子词表 + 互补 Logit Masking + 勒让德并行轨迹解码，一统推理与 $\ge 20\text{ Hz}$ 连续控制 | 多模态 VQA + 零样本桌面抓放 | ① 需改解码架构并重新联合训练 4B 模型；② 去掉显式 3D 几何/安全验证门控，对物理干扰和长程记忆缺少硬护栏 |
