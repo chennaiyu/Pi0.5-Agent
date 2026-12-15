@@ -25,15 +25,14 @@
   - 双系统（System 1 高频 VLA + System 2 慢速 RUA）何时相信 VLA、何时中断并移交 RUA？手工阈值在 `LIBERO-Pro 2.0` 的静/动态运行时扰动下极易崩溃。
   - 更进一步，**纯 Training-Free 方法存在四大公认短板**：① 均匀对所有时间步计分，容易对非关键自由空间步过敏感，而在真正决定成败的接触/抓取关键态漏检（DiVeR）；② 只“止血不长记性”，同类扰动每次都要重复唤醒慢速 System 2，无法突破冻结 VLA 的零支持（Zero-Support）能力上限；③ Client-Server 推理与长程校验引入的网络/计算延迟导致动作脱节与震荡（VLALagBench）。
 * **核心理论与架构方法（Frozen-Backbone + Ultra-Lightweight Adaptive Bridge，单卡 3060 / Colab 可完整复现）**：
-  1. **改进 1 — 决策关键态轻量学习验证器 + 严格留出共形鞅（`DecisionCriticalScorer` + `ConformalArbitrator`）**：
-     - 联合 System 1 VLA 多样本动作方差 $s_{\text{act}}(t)$、视觉偏离 $s_{\text{vis}}(t)$ 与 3D 预测-观测残差 $s_{\text{3D}}(t)$，在**独立训练集**上用不足 1K 参数的决策关键态加权岭回归学习非负模态权重（参考 DiVeR `arXiv:2610.04933`，对高动作分歧/接触关键态加权）；
-     - 随后在**严格留出（Held-Out）的正常标定轨迹集**上计算共形分位数与 Vovk-Shafer 幂鞅（$e_t = \kappa p_t^{\kappa-1}$，$M_t = M_{t-1} e_t$），**零数据泄漏地完整保留 Ville 不等式有限样本统计安全界** $\mathbb{P}(\exists t: M_t \ge 1/\alpha) \le \alpha$，同时在归因阶段按各模态加权贡献精准路由最小代价恢复动作（① 主动视角/VLM 复核、② 局部轨迹回退重置、③ 3D 场景图失效与 RUA 重规划）。
-  2. **改进 2 — System 2 → System 1 快权重残差蒸馏适配器（`ResidualActionAdapter` + `POST /v1/vla/distill`）**：
-     - 冻结 VLA/VLM 大模型主干参数，仅在动作输出端挂载超轻量快权重残差头 $a_t = a_{\text{VLA}} + \beta(c)\cdot \text{clip}(W_c [\phi_t, 1], \delta_{\max})$（参考 TTT-RM `arXiv:2610.04701` / VLaRL）。
-     - 当 System 2 成功完成一次归因恢复后，将验证通过的局部动作修正量在线推送到 `/v1/vla/distill` 毫秒级更新 $W_c$；对未见上下文门控严格为 $\beta=0$（**零退化、零灾难性遗忘**），随部署轮数增加显著减少 System 2 唤醒次数与端到端延迟。
-  3. **改进 3 — 异步重叠动作块执行与亚毫秒物理安全滤器（`AsyncChunkExecutor` + `PhysicsSafetyFilter`）**：
-     - 在当前动作块执行到一半（`prefetch_fraction`）时后台线程池预取下一块远程 VLA 推理结果，并与当前块做时间集成平滑（Temporal Ensembling），显著隐藏 Client-Server 网络与推理停顿（解决 VLALagBench 延迟脱节）；
-     - 所有下发动作经过亚毫秒级运动学/加速度安全盾（速度限幅、旋转限幅、加速度限幅与指数平滑，参考 ActionGround），防止高频抖动与越界碰撞。
+  1. **改进 1 — 四模态决策关键态轻量验证器 + 轨迹级/ACI 共形仲裁（`DecisionCriticalScorer` + `ConformalArbitrator`）**：
+     - 联合四路互补信号：视觉特征余弦漂移 $s_{\text{vis}}(t)$（`VisualDriftEstimator`）、VLA 多样本动作方差 $s_{\text{act}}(t)$、3D 预测-观测残差 $s_{\text{3D}}(t)$ 与**零额外传感器本体/接触跟踪残差** $s_{\text{prop}}(t)$（`compute_proprio_residual()`，捕获卡滞与滑脱）；在**独立训练集**上用不足 1K 参数的决策关键态加权岭回归学习非负模态权重（参考 DiVeR `arXiv:2610.04933`）；
+     - 针对机器人序列控制中步间时间相关破坏 i.i.d. 假设的经典质疑，提供**轨迹级极大值共形标定**（`calibrate_episodes()`，$\max_t S_t$ 在轨迹间天然满足严格可交换性）、**Vovk-Shafer 幂鞅**（`mode="martingale"`）以及**非平稳自适应共形推断**（`mode="aci"`，$\alpha_{t+1} = \alpha_t + \gamma(\alpha - \text{err}_t)$），并支持四类最小代价分层归因恢复（视角/VLM 复核、轨迹回退、3D 场景图重规划、柔顺松爪重抓）。
+  2. **改进 2 — 语义原型门控 + 共形安全回滚的快权重残差蒸馏（`ResidualActionAdapter` + `/v1/vla/distill` & `/v1/vla/feedback`）**：
+     - 冻结 VLA/VLM 大模型主干参数，仅在动作输出端挂载超轻量快权重残差头 $a_t = a_{\text{VLA}} + \beta(z)\cdot \text{clip}(W_k [\phi_t, 1], \delta_{\max})$（参考 TTT-RM `arXiv:2610.04701`）。
+     - 门控 $\beta(z)$ 由**语义/表征原型余弦相似度**、样本爬坡与置信度三者乘积决定：支持同义改写指令间平滑泛化，同时对无关任务严格保持 $\beta=0$（零遗忘）；若激活残差后仍触发共形中断，闭环总控自动经 `/v1/vla/feedback` 触发**共形安全回滚（Safe Conformal Rollback）**，迅速降权回退至 0。
+  3. **改进 3 — 端到端异步重叠闭环总控与亚毫秒物理安全滤器（`DualSystemClosedLoopController` + `AsyncChunkExecutor` + `PhysicsSafetyFilter`）**：
+     - 统一串联后台预取时间集成、块内每步共形实时中断（`should_continue` 钩子）、System 2 分层归因恢复、自动残差蒸馏与安全回滚，外加亚毫秒速度/旋转/加速度物理安全盾。
 
 ### 方案 B（已融合进核心评分）：预测编码 3D 场景图残差（Predictive-Coding 3D Residual）
 * **科学问题**：如何摆脱为每个技能手写后置条件规则，让机器人对任意未见任务自动判断“执行后物理世界是否偏离了预期”？

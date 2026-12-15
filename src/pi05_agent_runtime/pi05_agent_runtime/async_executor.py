@@ -78,13 +78,15 @@ class PhysicsSafetyFilter:
 
 @dataclass(frozen=True)
 class AsyncExecutionReport:
-    """Telemetry summarizing latency hiding and safety filtering over a rollout."""
+    """Telemetry summarizing latency hiding, conformal interruption, and safety filtering."""
 
     executed_steps: int
     rpc_calls: int
     total_stall_ms: float
     avg_stall_ms_per_rpc: float
     actions: tuple[tuple[float, ...], ...]
+    interrupted: bool = False
+    max_residual_beta: float = 0.0
 
 
 class AsyncChunkExecutor:
@@ -113,12 +115,15 @@ class AsyncChunkExecutor:
         total_steps: int,
         build_request: Callable[[int], VLAActionRequest],
         apply_action: Callable[[tuple[float, ...]], None],
+        should_continue: Callable[[int, tuple[float, ...], VLAActionResponse], bool] | None = None,
     ) -> AsyncExecutionReport:
-        """Execute total_steps with overlapped background chunk prefetching and safety filtering."""
+        """Execute total_steps with overlapped background prefetch, safety shield, and live gating."""
         self._filter.reset()
         executed: list[tuple[float, ...]] = []
         rpc_calls = 0
         total_stall_ms = 0.0
+        interrupted = False
+        max_beta = 0.0
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             t0 = time.perf_counter()
@@ -126,8 +131,11 @@ class AsyncChunkExecutor:
             total_stall_ms += (time.perf_counter() - t0) * 1000.0
             rpc_calls += 1
             if not current_resp.ok or not current_resp.action_chunk:
-                return AsyncExecutionReport(0, rpc_calls, round(total_stall_ms, 2), round(total_stall_ms, 2), ())
+                return AsyncExecutionReport(
+                    0, rpc_calls, round(total_stall_ms, 2), round(total_stall_ms, 2), ()
+                )
 
+            max_beta = max(max_beta, float(current_resp.metadata.get("residual_beta", 0.0)))
             current_chunk = list(current_resp.action_chunk)
             chunk_idx = 0
             pending_future: Future[VLAActionResponse] | None = None
@@ -136,7 +144,6 @@ class AsyncChunkExecutor:
                 horizon = len(current_chunk)
                 prefetch_trigger = max(1, int(horizon * self._prefetch_fraction))
 
-                # Trigger background prefetch halfway through current chunk
                 if (
                     pending_future is None
                     and chunk_idx >= prefetch_trigger
@@ -146,7 +153,6 @@ class AsyncChunkExecutor:
 
                 raw_act = current_chunk[chunk_idx]
 
-                # Temporal ensembling if prefetched chunk already arrived before boundary
                 if pending_future is not None and pending_future.done():
                     next_resp = pending_future.result()
                     rpc_calls += 1
@@ -158,6 +164,10 @@ class AsyncChunkExecutor:
                             for j in range(min(len(raw_act), len(next_resp.action_chunk[0])))
                         )
                         raw_act = blended
+                        current_resp = next_resp
+                        max_beta = max(
+                            max_beta, float(current_resp.metadata.get("residual_beta", 0.0))
+                        )
                         current_chunk = list(next_resp.action_chunk)
                         chunk_idx = 0
 
@@ -165,6 +175,12 @@ class AsyncChunkExecutor:
                 apply_action(safe_act)
                 executed.append(safe_act)
                 chunk_idx += 1
+
+                if should_continue is not None and not should_continue(step_i, safe_act, current_resp):
+                    interrupted = True
+                    if pending_future is not None:
+                        pending_future.cancel()
+                    break
 
                 if chunk_idx >= len(current_chunk) and step_i + 1 < total_steps:
                     t_wait = time.perf_counter()
@@ -177,6 +193,8 @@ class AsyncChunkExecutor:
                     rpc_calls += 1
                     if not next_resp.ok or not next_resp.action_chunk:
                         break
+                    current_resp = next_resp
+                    max_beta = max(max_beta, float(current_resp.metadata.get("residual_beta", 0.0)))
                     current_chunk = list(next_resp.action_chunk)
                     chunk_idx = 0
 
@@ -187,4 +205,6 @@ class AsyncChunkExecutor:
             total_stall_ms=round(total_stall_ms, 2),
             avg_stall_ms_per_rpc=round(avg_stall, 2),
             actions=tuple(executed),
+            interrupted=interrupted,
+            max_residual_beta=round(max_beta, 4),
         )

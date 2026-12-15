@@ -33,10 +33,11 @@
 ## 三、Client-Server 推理协议与双系统桥接（`pi05_agent_runtime` & `conformal_arbitrator`）
 
 - `GET /health`：返回模型元信息（`backend`、`model_name`、`device`、`action_horizon`）及当前已蒸馏残差样本数 `residual_demos`。
-- `POST /v1/vla/act`：接收 `VLAActionRequest`（子指令 + Base64 图像 + 本体/目标位姿 + 多样本采样数 `num_samples`），返回 `VLAActionResponse`（残差校正后的连续 `action_chunk` + `action_variance` + `visual_drift` + 置信度 + 耗时）。
-- `POST /v1/vla/distill`：接收 `RecoveryDistillRequest`（上下文键 + 状态特征 + System 2 验证通过的恢复动作残差），毫秒级更新 `ResidualActionAdapter` 快权重（未见上下文 $\beta=0$ 零退化）。
-- `ConformalArbitrator` + `DecisionCriticalScorer`（`pi05_agent_application/conformal_arbitrator.py`）：联合 `visual_drift`、`action_variance` 与 `compute_3d_residual()`，通过严格留出标定的 E-Value 共形鞅进行毫秒级中断与分层故障归因。
-- `AsyncChunkExecutor` + `PhysicsSafetyFilter`（`pi05_agent_runtime/async_executor.py`）：后台预取重叠隐藏远程 RPC 延迟，并施加亚毫秒速度/旋转/加速度安全限幅。
+- `POST /v1/vla/act`：接收 `VLAActionRequest`（子指令 + Base64 图像 + 本体/目标位姿 + `num_samples` + 可选 `context_embedding`），服务端通过 `VisualDriftEstimator` 计算真实视觉特征余弦漂移并应用语义门控残差，返回 `VLAActionResponse`。
+- `POST /v1/vla/distill`：接收 `RecoveryDistillRequest`（上下文键/嵌入 + 状态特征 + System 2 验证通过的恢复动作残差），毫秒级更新 `ResidualActionAdapter` 快权重与语义原型。
+- `POST /v1/vla/feedback`：接收 `ResidualFeedbackRequest`（`improved: bool`），当激活残差未改善共形风险时自动触发安全回滚降权（Safe Conformal Rollback）。
+- `ConformalArbitrator` + `DecisionCriticalScorer`（`pi05_agent_application/conformal_arbitrator.py`）：联合四模态（`visual_drift`、`action_variance`、`residual_3d`、`proprio_residual`），支持 `split`（含轨迹级 `calibrate_episodes()`）、`martingale` 与非平稳 `aci` 三种仲裁模式及四类故障归因。
+- `DualSystemClosedLoopController` + `AsyncChunkExecutor` + `PhysicsSafetyFilter`（`pi05_agent_runtime/closed_loop.py`, `async_executor.py`）：端到端串联后台预取、块内实时共形中断、System 2 恢复、自动蒸馏与安全回滚。
 - 客户端 `RemoteRuntimeClient` & `RemoteVLASkillAdapter` 内置超时与确定性降级。
 
 ## 四、当前可实现的 5 类核心任务

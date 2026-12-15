@@ -14,7 +14,7 @@ class ModelMetadata:
     device: str = "cpu"
     action_horizon: int = 8
     action_dim: int = 7
-    version: str = "0.2.0"
+    version: str = "0.3.0"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -37,6 +37,7 @@ class VLAActionRequest:
     target_pose_map: tuple[float, float, float] | None = None
     num_samples: int = 1
     seed: int | None = None
+    context_embedding: tuple[float, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +47,7 @@ class VLAActionRequest:
             "target_pose_map": list(self.target_pose_map) if self.target_pose_map else None,
             "num_samples": self.num_samples,
             "seed": self.seed,
+            "context_embedding": list(self.context_embedding),
         }
 
     @classmethod
@@ -56,6 +58,7 @@ class VLAActionRequest:
         if isinstance(raw_pose, Sequence) and len(raw_pose) == 3:
             pose = (float(raw_pose[0]), float(raw_pose[1]), float(raw_pose[2]))
         raw_seed = data.get("seed")
+        raw_emb = data.get("context_embedding") or []
         return cls(
             instruction=str(data.get("instruction", "")),
             image_b64=str(data.get("image_b64", "")),
@@ -63,6 +66,7 @@ class VLAActionRequest:
             target_pose_map=pose,
             num_samples=max(1, int(data.get("num_samples", 1))),
             seed=int(raw_seed) if raw_seed is not None else None,
+            context_embedding=tuple(float(v) for v in raw_emb),
         )
 
 
@@ -116,20 +120,49 @@ class RecoveryDistillRequest:
     context_key: str
     feature: tuple[float, ...]
     action_delta: tuple[float, ...]
+    context_embedding: tuple[float, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "context_key": self.context_key,
             "feature": list(self.feature),
             "action_delta": list(self.action_delta),
+            "context_embedding": list(self.context_embedding),
         }
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RecoveryDistillRequest:
         raw_feat = data.get("feature") or []
         raw_delta = data.get("action_delta") or []
+        raw_emb = data.get("context_embedding") or []
         return cls(
             context_key=str(data.get("context_key", "default")),
             feature=tuple(float(v) for v in raw_feat),
             action_delta=tuple(float(v) for v in raw_delta),
+            context_embedding=tuple(float(v) for v in raw_emb),
+        )
+
+
+@dataclass(frozen=True)
+class ResidualFeedbackRequest:
+    """Conformal feedback payload rewarding beneficial residuals or rolling back harmful ones."""
+
+    context_key: str
+    improved: bool
+    context_embedding: tuple[float, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "context_key": self.context_key,
+            "improved": self.improved,
+            "context_embedding": list(self.context_embedding),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ResidualFeedbackRequest:
+        raw_emb = data.get("context_embedding") or []
+        return cls(
+            context_key=str(data.get("context_key", "default")),
+            improved=bool(data.get("improved", False)),
+            context_embedding=tuple(float(v) for v in raw_emb),
         )

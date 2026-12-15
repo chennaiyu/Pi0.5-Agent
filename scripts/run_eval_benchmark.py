@@ -43,6 +43,7 @@ def _sample_nominal_signal(rng: random.Random) -> NonconformitySignal:
         visual_drift=max(0.0, rng.gauss(0.04, 0.015)),
         action_variance=max(0.0, rng.gauss(0.008, 0.003)),
         residual_3d=max(0.0, rng.gauss(0.12, 0.05)),
+        proprio_residual=max(0.0, rng.gauss(0.08, 0.03)),
     )
 
 
@@ -56,6 +57,7 @@ def _sample_perturbed_signal(
                 visual_drift=base.visual_drift + rng.uniform(0.14, 0.28),
                 action_variance=base.action_variance + rng.uniform(0.0, 0.005),
                 residual_3d=base.residual_3d,
+                proprio_residual=base.proprio_residual,
             ),
             FailureAttribution.PERCEPTION_SHIFT,
         )
@@ -65,6 +67,7 @@ def _sample_perturbed_signal(
                 visual_drift=base.visual_drift,
                 action_variance=base.action_variance + rng.uniform(0.035, 0.08),
                 residual_3d=base.residual_3d + rng.uniform(0.0, 0.15),
+                proprio_residual=base.proprio_residual,
             ),
             FailureAttribution.TRAJECTORY_INSTABILITY,
         )
@@ -74,8 +77,19 @@ def _sample_perturbed_signal(
                 visual_drift=base.visual_drift,
                 action_variance=base.action_variance,
                 residual_3d=base.residual_3d + rng.uniform(1.1, 2.2),
+                proprio_residual=base.proprio_residual,
             ),
             FailureAttribution.TOPOLOGY_OR_3D_MISMATCH,
+        )
+    if perturbation == "contact_jam":
+        return (
+            NonconformitySignal(
+                visual_drift=base.visual_drift,
+                action_variance=base.action_variance,
+                residual_3d=base.residual_3d,
+                proprio_residual=base.proprio_residual + rng.uniform(1.6, 3.0),
+            ),
+            FailureAttribution.CONTACT_OR_PROPRIO_FAULT,
         )
     return base, FailureAttribution.NONE
 
@@ -119,11 +133,11 @@ def run_ablation_suite(
     train_nominal = [_sample_nominal_signal(rng) for _ in range(80)]
     train_failures = [
         _sample_perturbed_signal(rng, pert)[0]
-        for pert in ("visual_shift", "trajectory_ood", "relocated_object")
+        for pert in ("visual_shift", "trajectory_ood", "relocated_object", "contact_jam")
         for _ in range(25)
     ]
     cal_signals = [_sample_nominal_signal(rng) for _ in range(120)]
-    perturbations = ("nominal", "visual_shift", "trajectory_ood", "relocated_object")
+    perturbations = ("nominal", "visual_shift", "trajectory_ood", "relocated_object", "contact_jam")
 
     methods = (
         "1_Pure_VLA_OpenLoop",
@@ -202,8 +216,9 @@ def run_ablation_suite(
                         live_sig.visual_drift * 5.0
                         + live_sig.action_variance * 40.0
                         + live_sig.residual_3d
+                        + live_sig.proprio_residual * 0.8
                     )
-                    if raw_sum > 1.35:
+                    if raw_sum > 1.55:
                         triggered = True
                         break
                 else:

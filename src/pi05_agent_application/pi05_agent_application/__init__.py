@@ -9,6 +9,7 @@ from .conformal_arbitrator import (
     NonconformitySignal,
     RecoveryAction,
     compute_3d_residual,
+    compute_proprio_residual,
 )
 from .orchestrator import (
     DEFAULT_INSPECT_CATALOG,
@@ -51,4 +52,5 @@ __all__ = [
     "SkillRegistry",
     "TaskCancelled",
     "compute_3d_residual",
+    "compute_proprio_residual",
 ]

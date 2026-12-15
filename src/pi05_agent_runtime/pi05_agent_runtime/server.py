@@ -11,10 +11,12 @@ from typing import Any, Protocol
 from .protocol import (
     ModelMetadata,
     RecoveryDistillRequest,
+    ResidualFeedbackRequest,
     VLAActionRequest,
     VLAActionResponse,
 )
 from .residual_adapter import RecoveryDemo, ResidualActionAdapter
+from .visual_drift import VisualDriftEstimator
 
 
 class VLAPolicyBackend(Protocol):
@@ -165,6 +167,7 @@ class RuntimeInferenceServer:
         port: int = 8090,
         backend: VLAPolicyBackend | None = None,
         residual_adapter: ResidualActionAdapter | None = None,
+        visual_drift_estimator: VisualDriftEstimator | None = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -172,12 +175,17 @@ class RuntimeInferenceServer:
         self._residual = residual_adapter or ResidualActionAdapter(
             action_dim=self._backend.metadata.action_dim
         )
+        self._visual_drift = visual_drift_estimator or VisualDriftEstimator()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     @property
     def residual_adapter(self) -> ResidualActionAdapter:
         return self._residual
+
+    @property
+    def visual_drift_estimator(self) -> VisualDriftEstimator:
+        return self._visual_drift
 
     @property
     def address(self) -> tuple[str, int]:
@@ -218,6 +226,7 @@ class RuntimeInferenceServer:
     def _build_httpd(self) -> ThreadingHTTPServer:
         backend = self._backend
         residual = self._residual
+        visual_drift = self._visual_drift
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -234,7 +243,7 @@ class RuntimeInferenceServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
 
             def do_POST(self) -> None:
-                if self.path not in {"/v1/vla/act", "/v1/vla/distill"}:
+                if self.path not in {"/v1/vla/act", "/v1/vla/distill", "/v1/vla/feedback"}:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
                     return
                 try:
@@ -251,6 +260,7 @@ class RuntimeInferenceServer:
                                 context_key=dreq.context_key,
                                 feature=dreq.feature,
                                 action_delta=dreq.action_delta,
+                                context_embedding=dreq.context_embedding,
                             )
                         )
                         self._send_json(
@@ -259,7 +269,29 @@ class RuntimeInferenceServer:
                                 "ok": True,
                                 "context_key": dreq.context_key,
                                 "demo_count": count,
-                                "gate_beta": residual.gate_beta(dreq.context_key),
+                                "gate_beta": residual.gate_beta(
+                                    dreq.context_key, dreq.context_embedding
+                                ),
+                            },
+                        )
+                        return
+
+                    if self.path == "/v1/vla/feedback":
+                        freq = ResidualFeedbackRequest.from_dict(body)
+                        trust = residual.record_outcome(
+                            freq.context_key,
+                            improved=freq.improved,
+                            context_embedding=freq.context_embedding,
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "context_key": freq.context_key,
+                                "trust": trust,
+                                "gate_beta": residual.gate_beta(
+                                    freq.context_key, freq.context_embedding
+                                ),
                             },
                         )
                         return
@@ -267,22 +299,35 @@ class RuntimeInferenceServer:
                     req = VLAActionRequest.from_dict(body)
                     resp = backend.predict(req)
                     if resp.ok and resp.action_chunk:
+                        meta = dict(resp.metadata)
+                        live_drift = resp.visual_drift
+                        computed_drift = visual_drift.compute_drift_from_b64(req.image_b64)
+                        if computed_drift is not None:
+                            live_drift = computed_drift
+                            meta["visual_drift_source"] = "visual_encoder"
+
                         feat = req.proprioception or (req.target_pose_map or ())
-                        beta = residual.gate_beta(req.instruction)
+                        beta = residual.gate_beta(req.instruction, req.context_embedding)
+                        chunk = resp.action_chunk
                         if beta > 0.0:
-                            corrected = residual.apply_to_chunk(
-                                req.instruction, feat, resp.action_chunk
+                            chunk = residual.apply_to_chunk(
+                                req.instruction,
+                                feat,
+                                resp.action_chunk,
+                                req.context_embedding,
                             )
-                            resp = VLAActionResponse(
-                                ok=True,
-                                action_chunk=corrected,
-                                confidence=resp.confidence,
-                                action_variance=resp.action_variance,
-                                visual_drift=resp.visual_drift,
-                                latency_ms=resp.latency_ms,
-                                metadata={**resp.metadata, "residual_beta": beta},
-                                error=resp.error,
-                            )
+                            meta["residual_beta"] = beta
+
+                        resp = VLAActionResponse(
+                            ok=True,
+                            action_chunk=chunk,
+                            confidence=resp.confidence,
+                            action_variance=resp.action_variance,
+                            visual_drift=live_drift,
+                            latency_ms=resp.latency_ms,
+                            metadata=meta,
+                            error=resp.error,
+                        )
                     status = HTTPStatus.OK if resp.ok else HTTPStatus.BAD_REQUEST
                     self._send_json(status, resp.to_dict())
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:

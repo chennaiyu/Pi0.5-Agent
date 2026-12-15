@@ -13,7 +13,12 @@ import numpy.typing as npt
 from pi05_agent_core.domain import ReasonCode, SkillOutcome
 from pi05_agent_core.ports import SkillPort
 
-from .protocol import RecoveryDistillRequest, VLAActionRequest, VLAActionResponse
+from .protocol import (
+    RecoveryDistillRequest,
+    ResidualFeedbackRequest,
+    VLAActionRequest,
+    VLAActionResponse,
+)
 
 
 class RemoteRuntimeClient:
@@ -68,6 +73,22 @@ class RemoteRuntimeClient:
         body = json.dumps(request.to_dict()).encode("utf-8")
         req = urllib.request.Request(
             f"{self._base_url}/v1/vla/distill",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data if isinstance(data, dict) else None
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            return None
+
+    def report_residual_feedback(self, request: ResidualFeedbackRequest) -> dict[str, Any] | None:
+        """Send conformal outcome feedback to reinforce or safely roll back a residual adapter."""
+        body = json.dumps(request.to_dict()).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/vla/feedback",
             data=body,
             headers={"Content-Type": "application/json"},
             method="POST",
