@@ -11,6 +11,7 @@ build/
 *.db3
 .env
 output/
+results/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

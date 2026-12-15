@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import numpy as np
+import numpy.typing as npt
+
+
+@dataclass(frozen=True)
+class EnvObservation:
+    """Unified visual + proprioceptive observation across LIBERO, RoboCasa, and custom MuJoCo."""
+
+    rgb: npt.NDArray[np.uint8]
+    depth: npt.NDArray[np.float32] | None
+    proprioception: tuple[float, ...]
+    task_instruction: str
+    step_index: int = 0
+    info: Mapping[str, Any] = field(default_factory=dict)
+
+
+class EmbodiedEnvAdapter(Protocol):
+    """Unified simulator contract decoupling RUA+VLA experiments from benchmark-specific APIs."""
+
+    @property
+    def benchmark_name(self) -> str: ...
+
+    @property
+    def suite_name(self) -> str: ...
+
+    def reset(self, task_id: int = 0) -> EnvObservation: ...
+
+    def step(
+        self, action_chunk: Sequence[Sequence[float]]
+    ) -> tuple[EnvObservation, bool, bool]: ...
+
+    def is_success(self) -> bool: ...
+
+    def close(self) -> None: ...
+
+
+class LiberoEnvAdapter:
+    """Adapter for LIBERO & LIBERO-Pro 2.0 (MuJoCo/robosuite); imports lazily on GPU/Linux hosts."""
+
+    def __init__(
+        self,
+        *,
+        suite_name: str = "libero_10",
+        image_height: int = 256,
+        image_width: int = 256,
+        camera_name: str = "agentview",
+    ) -> None:
+        self._suite_name = suite_name
+        self._image_height = image_height
+        self._image_width = image_width
+        self._camera_name = camera_name
+        self._env: Any = None
+        self._instruction: str = ""
+        self._step_index = 0
+        self._last_done = False
+
+    @property
+    def benchmark_name(self) -> str:
+        return "libero"
+
+    @property
+    def suite_name(self) -> str:
+        return self._suite_name
+
+    def reset(self, task_id: int = 0) -> EnvObservation:
+        try:
+            from libero.libero import benchmark, get_libero_path
+            from libero.libero.envs import OffScreenRenderEnv
+        except ImportError as exc:
+            raise RuntimeError(
+                "LIBERO is not installed in this environment. "
+                "Install from https://github.com/Lifelong-Robot-Learning/LIBERO "
+                "(or Zxy-MLlab/LIBERO-PRO for perturbation suites)."
+            ) from exc
+
+        if self._env is not None:
+            self._env.close()
+
+        bench_dict = benchmark.get_benchmark_dict()
+        task_suite = bench_dict[self._suite_name]()
+        task = task_suite.get_task(task_id)
+        bddl_file = f"{get_libero_path('bddl_files')}/{task.problem_folder}/{task.bddl_file}"
+
+        self._env = OffScreenRenderEnv(
+            bddl_file_name=bddl_file,
+            camera_heights=self._image_height,
+            camera_widths=self._image_width,
+            camera_depths=True,
+        )
+        self._env.seed(0)
+        raw_obs = self._env.reset()
+        self._instruction = str(task.language)
+        self._step_index = 0
+        self._last_done = False
+        return self._convert_obs(raw_obs)
+
+    def step(
+        self, action_chunk: Sequence[Sequence[float]]
+    ) -> tuple[EnvObservation, bool, bool]:
+        if self._env is None:
+            raise RuntimeError("Call reset() before step()")
+        raw_obs: dict[str, Any] = {}
+        done = False
+        for action in action_chunk:
+            raw_obs, _, done, _ = self._env.step(list(action))
+            self._step_index += 1
+            if done:
+                break
+        self._last_done = bool(done)
+        return self._convert_obs(raw_obs), self._last_done, self.is_success()
+
+    def is_success(self) -> bool:
+        if self._env is None:
+            return False
+        return bool(self._env.check_success())
+
+    def close(self) -> None:
+        if self._env is not None:
+            self._env.close()
+            self._env = None
+
+    def _convert_obs(self, raw_obs: Mapping[str, Any]) -> EnvObservation:
+        rgb_key = f"{self._camera_name}_image"
+        depth_key = f"{self._camera_name}_depth"
+        rgb = np.asarray(raw_obs.get(rgb_key, np.zeros((self._image_height, self._image_width, 3))), dtype=np.uint8)
+        depth_raw = raw_obs.get(depth_key)
+        depth = np.asarray(depth_raw, dtype=np.float32) if depth_raw is not None else None
+        ee_pos = raw_obs.get("robot0_eef_pos", ())
+        gripper = raw_obs.get("robot0_gripper_qpos", ())
+        prop = tuple(float(x) for x in ee_pos) + tuple(float(x) for x in gripper)
+        return EnvObservation(
+            rgb=rgb,
+            depth=depth,
+            proprioception=prop,
+            task_instruction=self._instruction,
+            step_index=self._step_index,
+        )
+
+
+class RoboCasaEnvAdapter:
+    """Adapter for RoboCasa mobile-manipulation kitchen suites (MuJoCo/robosuite)."""
+
+    def __init__(
+        self,
+        *,
+        env_name: str = "PnPCounterToCab",
+        robots: str = "PandaOmron",
+        image_height: int = 256,
+        image_width: int = 256,
+    ) -> None:
+        self._env_name = env_name
+        self._robots = robots
+        self._image_height = image_height
+        self._image_width = image_width
+        self._env: Any = None
+        self._instruction: str = ""
+        self._step_index = 0
+
+    @property
+    def benchmark_name(self) -> str:
+        return "robocasa"
+
+    @property
+    def suite_name(self) -> str:
+        return self._env_name
+
+    def reset(self, task_id: int = 0) -> EnvObservation:
+        try:
+            import robocasa  # noqa: F401
+            import robosuite
+        except ImportError as exc:
+            raise RuntimeError(
+                "RoboCasa is not installed in this environment. "
+                "Install from https://github.com/robocasa/robocasa."
+            ) from exc
+
+        if self._env is None:
+            self._env = robosuite.make(
+                env_name=self._env_name,
+                robots=self._robots,
+                has_renderer=False,
+                has_offscreen_renderer=True,
+                use_camera_obs=True,
+                camera_depths=True,
+                camera_heights=self._image_height,
+                camera_widths=self._image_width,
+            )
+        raw_obs = self._env.reset()
+        meta = self._env.get_ep_meta() if hasattr(self._env, "get_ep_meta") else {}
+        self._instruction = str(meta.get("lang", f"{self._env_name} #{task_id}"))
+        self._step_index = 0
+        return self._convert_obs(raw_obs)
+
+    def step(
+        self, action_chunk: Sequence[Sequence[float]]
+    ) -> tuple[EnvObservation, bool, bool]:
+        if self._env is None:
+            raise RuntimeError("Call reset() before step()")
+        raw_obs: dict[str, Any] = {}
+        done = False
+        for action in action_chunk:
+            raw_obs, _, done, _ = self._env.step(np.asarray(action, dtype=np.float64))
+            self._step_index += 1
+            if done:
+                break
+        return self._convert_obs(raw_obs), bool(done), self.is_success()
+
+    def is_success(self) -> bool:
+        if self._env is None or not hasattr(self._env, "_check_success"):
+            return False
+        return bool(self._env._check_success())
+
+    def close(self) -> None:
+        if self._env is not None:
+            self._env.close()
+            self._env = None
+
+    def _convert_obs(self, raw_obs: Mapping[str, Any]) -> EnvObservation:
+        rgb_raw = raw_obs.get("robot0_agentview_left_image")
+        if rgb_raw is None:
+            rgb_raw = np.zeros((self._image_height, self._image_width, 3), dtype=np.uint8)
+        depth_raw = raw_obs.get("robot0_agentview_left_depth")
+        depth = np.asarray(depth_raw, dtype=np.float32) if depth_raw is not None else None
+        ee_pos = raw_obs.get("robot0_eef_pos", ())
+        return EnvObservation(
+            rgb=np.asarray(rgb_raw, dtype=np.uint8),
+            depth=depth,
+            proprioception=tuple(float(x) for x in ee_pos),
+            task_instruction=self._instruction,
+            step_index=self._step_index,
+        )

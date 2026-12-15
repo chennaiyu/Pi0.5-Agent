@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
 
-from .protocol import ModelMetadata, VLAActionRequest, VLAActionResponse
+from .protocol import (
+    ModelMetadata,
+    RecoveryDistillRequest,
+    VLAActionRequest,
+    VLAActionResponse,
+)
+from .residual_adapter import RecoveryDemo, ResidualActionAdapter
 
 
 class VLAPolicyBackend(Protocol):
@@ -20,16 +27,24 @@ class VLAPolicyBackend(Protocol):
 
 
 class StubVLAPolicyBackend:
-    """Deterministic lightweight VLA backend for CPU testing and protocol verification."""
+    """Deterministic lightweight VLA backend with controllable multi-sample uncertainty telemetry."""
 
-    def __init__(self, *, action_horizon: int = 8) -> None:
+    def __init__(
+        self,
+        *,
+        action_horizon: int = 8,
+        base_noise_std: float = 0.015,
+        visual_drift: float = 0.02,
+    ) -> None:
         self._meta = ModelMetadata(
             backend="stub_vla",
-            model_name="deterministic-action-chunk-v1",
+            model_name="deterministic-action-chunk-v2",
             device="cpu",
             action_horizon=action_horizon,
             action_dim=7,
         )
+        self.base_noise_std = base_noise_std
+        self.visual_drift = visual_drift
 
     @property
     def metadata(self) -> ModelMetadata:
@@ -45,27 +60,59 @@ class StubVLAPolicyBackend:
                 metadata=self._meta.to_dict(),
             )
 
-        # Generate a smooth 7-DoF delta-pose + gripper action chunk toward target_pose_map
         tx, ty, tz = request.target_pose_map or (0.3, 0.0, 0.75)
         n = self._meta.action_horizon
-        chunk = tuple(
-            (
-                round(tx / n, 4),
-                round(ty / n, 4),
-                round((tz - 0.8) / n, 4),
+        base_chunk = [
+            [
+                tx / n,
+                ty / n,
+                (tz - 0.8) / n,
                 0.0,
                 0.0,
                 0.0,
-                1.0 if idx >= n - 2 else 0.0,  # Close gripper near end of chunk
-            )
+                1.0 if idx >= n - 2 else 0.0,
+            ]
             for idx in range(n)
-        )
+        ]
+
+        rng = random.Random(request.seed if request.seed is not None else 42)
+        m = max(1, request.num_samples)
+        if m == 1:
+            mean_chunk = tuple(tuple(round(v, 4) for v in row) for row in base_chunk)
+            action_var = round(self.base_noise_std ** 2, 6)
+        else:
+            samples: list[list[list[float]]] = []
+            for _ in range(m):
+                sample = [
+                    [
+                        val + (rng.gauss(0.0, self.base_noise_std) if col < 6 else 0.0)
+                        for col, val in enumerate(row)
+                    ]
+                    for row in base_chunk
+                ]
+                samples.append(sample)
+            mean_rows = [
+                [sum(samples[s][r][c] for s in range(m)) / m for c in range(7)]
+                for r in range(n)
+            ]
+            sq_diffs = [
+                (samples[s][r][c] - mean_rows[r][c]) ** 2
+                for s in range(m)
+                for r in range(n)
+                for c in range(6)
+            ]
+            action_var = round(sum(sq_diffs) / max(1, len(sq_diffs)), 6)
+            mean_chunk = tuple(tuple(round(v, 4) for v in row) for row in mean_rows)
+
+        conf = round(max(0.1, min(0.99, 0.96 - 1.5 * action_var - 0.4 * self.visual_drift)), 3)
         return VLAActionResponse(
             ok=True,
-            action_chunk=chunk,
-            confidence=0.92,
+            action_chunk=mean_chunk,
+            confidence=conf,
+            action_variance=action_var,
+            visual_drift=round(self.visual_drift, 4),
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            metadata=self._meta.to_dict(),
+            metadata={**self._meta.to_dict(), "num_samples": m},
         )
 
 
@@ -117,12 +164,20 @@ class RuntimeInferenceServer:
         host: str = "127.0.0.1",
         port: int = 8090,
         backend: VLAPolicyBackend | None = None,
+        residual_adapter: ResidualActionAdapter | None = None,
     ) -> None:
         self._host = host
         self._port = port
         self._backend: VLAPolicyBackend = backend or StubVLAPolicyBackend()
+        self._residual = residual_adapter or ResidualActionAdapter(
+            action_dim=self._backend.metadata.action_dim
+        )
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    @property
+    def residual_adapter(self) -> ResidualActionAdapter:
+        return self._residual
 
     @property
     def address(self) -> tuple[str, int]:
@@ -162,19 +217,24 @@ class RuntimeInferenceServer:
 
     def _build_httpd(self) -> ThreadingHTTPServer:
         backend = self._backend
+        residual = self._residual
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 if self.path == "/health":
                     self._send_json(
                         HTTPStatus.OK,
-                        {"status": "ok", "model": backend.metadata.to_dict()},
+                        {
+                            "status": "ok",
+                            "model": backend.metadata.to_dict(),
+                            "residual_demos": residual.demo_count(),
+                        },
                     )
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
 
             def do_POST(self) -> None:
-                if self.path != "/v1/vla/act":
+                if self.path not in {"/v1/vla/act", "/v1/vla/distill"}:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
                     return
                 try:
@@ -183,8 +243,46 @@ class RuntimeInferenceServer:
                     body = json.loads(raw) if raw else {}
                     if not isinstance(body, dict):
                         raise TypeError("request body must be a JSON object")
+
+                    if self.path == "/v1/vla/distill":
+                        dreq = RecoveryDistillRequest.from_dict(body)
+                        count = residual.record_recovery(
+                            RecoveryDemo(
+                                context_key=dreq.context_key,
+                                feature=dreq.feature,
+                                action_delta=dreq.action_delta,
+                            )
+                        )
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                "ok": True,
+                                "context_key": dreq.context_key,
+                                "demo_count": count,
+                                "gate_beta": residual.gate_beta(dreq.context_key),
+                            },
+                        )
+                        return
+
                     req = VLAActionRequest.from_dict(body)
                     resp = backend.predict(req)
+                    if resp.ok and resp.action_chunk:
+                        feat = req.proprioception or (req.target_pose_map or ())
+                        beta = residual.gate_beta(req.instruction)
+                        if beta > 0.0:
+                            corrected = residual.apply_to_chunk(
+                                req.instruction, feat, resp.action_chunk
+                            )
+                            resp = VLAActionResponse(
+                                ok=True,
+                                action_chunk=corrected,
+                                confidence=resp.confidence,
+                                action_variance=resp.action_variance,
+                                visual_drift=resp.visual_drift,
+                                latency_ms=resp.latency_ms,
+                                metadata={**resp.metadata, "residual_beta": beta},
+                                error=resp.error,
+                            )
                     status = HTTPStatus.OK if resp.ok else HTTPStatus.BAD_REQUEST
                     self._send_json(status, resp.to_dict())
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:

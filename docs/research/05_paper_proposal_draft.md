@@ -18,24 +18,32 @@
 
 ## 二、三大顶会级核心创新点候选（主推方案 A+B 融合）
 
-### 方案 A（主推理论主干）：在线共形风险控制驱动的 RUA ↔ VLA 双系统仲裁
-**Conformal Risk-Controlled Arbitration & Attribution for Dual-System RUA+VLA**
+### 方案 A（主推理论主干）：冻结大模型底座 + 超轻量自适应桥接的共形双系统仲裁
+**Conformal Risk-Controlled Arbitration, Fast-Weight Residual Distillation & Async Safety Execution for Dual-System RUA+VLA**
 
-* **尖锐科学问题**：双系统（System 1 高频 VLA + System 2 慢速 RUA）何时相信 VLA、何时中断并移交 RUA？现有方法全靠手工经验阈值，在 `LIBERO-Pro 2.0` 的 42 种静/动态运行时扰动下阈值崩溃——阈值过严则频繁中断慢如蜗牛，阈值过松则漏检导致任务失败。
-* **核心理论方法（Training-Free，单卡可做）**：
-  1. **多模态非一致性分数（Multimodal Nonconformity Score）**：联合 System 1 VLA 的动作分布不稳定度/隐表征偏离度 $s_{\text{act}}(t)$ 与 3D 物理预期-观测残差 $s_{\text{3D}}(t)$，构造统一风险分数 $S_t = \phi(s_{\text{act}}(t), s_{\text{3D}}(t))$。
-  2. **序贯共形检验 / E-Value 鞅风险界（Sequential Conformal / E-Value Arbitrator）**：仅需少量标定轨迹（Calibration Rollouts，**无需重训 VLA 或 VLM**），即可在任意未知分布漂移下给出**分布无关的有限样本统计保证（Distribution-Free Finite-Sample Risk Bound）**，将漏检风险控制在用户给定 $\alpha$ 以下，并自适应决定 Fast-Slow 唤醒时机。
-  3. **最小代价分层归因恢复（Minimal-Intervention Hierarchical Recovery）**：触发中断后，通过分量归因（感知残差主导 vs 动作不确定性主导 vs 拓扑关系冲突）精准路由到最小代价恢复动作——① 局部视角微调（Perception）、② 短期回退重置（Trajectory Backtrack）、③ 3D 场景图更新与 RUA 子目标重规划（Symbolic Replan）。
+* **尖锐科学问题（为什么纯“免重训 Training-Free”有上限？）**：
+  - 双系统（System 1 高频 VLA + System 2 慢速 RUA）何时相信 VLA、何时中断并移交 RUA？手工阈值在 `LIBERO-Pro 2.0` 的静/动态运行时扰动下极易崩溃。
+  - 更进一步，**纯 Training-Free 方法存在四大公认短板**：① 均匀对所有时间步计分，容易对非关键自由空间步过敏感，而在真正决定成败的接触/抓取关键态漏检（DiVeR）；② 只“止血不长记性”，同类扰动每次都要重复唤醒慢速 System 2，无法突破冻结 VLA 的零支持（Zero-Support）能力上限；③ Client-Server 推理与长程校验引入的网络/计算延迟导致动作脱节与震荡（VLALagBench）。
+* **核心理论与架构方法（Frozen-Backbone + Ultra-Lightweight Adaptive Bridge，单卡 3060 / Colab 可完整复现）**：
+  1. **改进 1 — 决策关键态轻量学习验证器 + 严格留出共形鞅（`DecisionCriticalScorer` + `ConformalArbitrator`）**：
+     - 联合 System 1 VLA 多样本动作方差 $s_{\text{act}}(t)$、视觉偏离 $s_{\text{vis}}(t)$ 与 3D 预测-观测残差 $s_{\text{3D}}(t)$，在**独立训练集**上用不足 1K 参数的决策关键态加权岭回归学习非负模态权重（参考 DiVeR `arXiv:2610.04933`，对高动作分歧/接触关键态加权）；
+     - 随后在**严格留出（Held-Out）的正常标定轨迹集**上计算共形分位数与 Vovk-Shafer 幂鞅（$e_t = \kappa p_t^{\kappa-1}$，$M_t = M_{t-1} e_t$），**零数据泄漏地完整保留 Ville 不等式有限样本统计安全界** $\mathbb{P}(\exists t: M_t \ge 1/\alpha) \le \alpha$，同时在归因阶段按各模态加权贡献精准路由最小代价恢复动作（① 主动视角/VLM 复核、② 局部轨迹回退重置、③ 3D 场景图失效与 RUA 重规划）。
+  2. **改进 2 — System 2 → System 1 快权重残差蒸馏适配器（`ResidualActionAdapter` + `POST /v1/vla/distill`）**：
+     - 冻结 VLA/VLM 大模型主干参数，仅在动作输出端挂载超轻量快权重残差头 $a_t = a_{\text{VLA}} + \beta(c)\cdot \text{clip}(W_c [\phi_t, 1], \delta_{\max})$（参考 TTT-RM `arXiv:2610.04701` / VLaRL）。
+     - 当 System 2 成功完成一次归因恢复后，将验证通过的局部动作修正量在线推送到 `/v1/vla/distill` 毫秒级更新 $W_c$；对未见上下文门控严格为 $\beta=0$（**零退化、零灾难性遗忘**），随部署轮数增加显著减少 System 2 唤醒次数与端到端延迟。
+  3. **改进 3 — 异步重叠动作块执行与亚毫秒物理安全滤器（`AsyncChunkExecutor` + `PhysicsSafetyFilter`）**：
+     - 在当前动作块执行到一半（`prefetch_fraction`）时后台线程池预取下一块远程 VLA 推理结果，并与当前块做时间集成平滑（Temporal Ensembling），显著隐藏 Client-Server 网络与推理停顿（解决 VLALagBench 延迟脱节）；
+     - 所有下发动作经过亚毫秒级运动学/加速度安全盾（速度限幅、旋转限幅、加速度限幅与指数平滑，参考 ActionGround），防止高频抖动与越界碰撞。
 
-### 方案 B（可独立成篇，或与方案 A 强强融合）：预测编码 3D 场景图残差（Predictive-Coding 3D Residual）
+### 方案 B（已融合进核心评分）：预测编码 3D 场景图残差（Predictive-Coding 3D Residual）
 * **科学问题**：如何摆脱为每个技能手写后置条件规则，让机器人对任意未见任务自动判断“执行后物理世界是否偏离了预期”？
-* **核心方法**：在执行技能前，由 3D 场景图 + 轻量前向物理状态预测器生成预期 3D 场景变换 $\hat{\mathcal{G}}_{t+1}$；执行后将真实 RGB-D 观测重建的 $\mathcal{G}_{t+1}$ 与之做几何-语义双向残差计算，自动定位偏离的物体与关系边，并基于**预期信息增益（Expected Information Gain, EIG）**选择最优下一步观察视角。
+* **核心方法**：在执行技能前，由 3D 场景图生成预期后置状态 `ExpectedPostState`（预期 3D 位姿、可见性、持握状态）；执行后通过 `compute_3d_residual()` 计算无量纲几何-拓扑残差，并直接输入 `ConformalArbitrator`，自动定位偏离来源。
 
-### 方案 C（偏 Continual / Test-Time Evolution 路线）：测试时物理经验自进化 RUA
-* **科学问题**：现有 RUA（OpenRUA / uni-robot-agent）都是无状态静态推理，在重复部署中反复踩相同的物理坑（光照、遮挡、抓取偏置），无法从失败恢复中在线变强。
-* **核心方法**：把失败恢复轨迹在线蒸馏为可检索的**结构化物理约束记忆（Procedural Failure Priors）**，在测试时无梯度（Gradient-Free）注入 RUA 工具参数与 VLA 子目标条件，画出随部署轮数持续提升成功率、持续降低步数的 **Test-Time Evolution 曲线**。
+### 方案 C（已融合进改进 2）：测试时经验自进化（Test-Time Self-Evolution）
+* **科学问题**：现有 RUA 都是无状态静态推理，在重复部署中反复踩相同的物理坑。
+* **核心方法**：结合 3D 场景图失效记忆与 `ResidualActionAdapter` 在线残差蒸馏，无需反向传播重训大模型，即可画出随部署轮数持续降低 RUA 干预率、提升成功率的 **Test-Time Evolution 曲线**。
 
-> **建议拍板组合**：以 **「方案 A（在线共形风险控制双系统仲裁）+ 方案 B 的 3D 预测-观测残差作为核心非一致性分数」** 为论文主线。既有严格的**统计安全理论界（顶刊 T-RO / CoRL / RSS 杀手锏）**，又有通用的 **3D 场景图物理可解释性**，且完全 **Training-Free**（适配单卡 3060 / 云端单张 4090）。
+> **最终拍板组合**：**「冻结大底座 + 超轻量自适应桥接（Frozen-Backbone + Lightweight Adaptive Bridge）」**——核心为 **决策关键态共形鞅仲裁（改进 1）+ 3D 预测-观测残差 + System 2→1 快权重残差蒸馏（改进 2）+ 异步重叠执行与物理安全滤器（改进 3）**。既完整保留**分布无关有限样本理论界（Theorem 1）**，又正面补齐了纯 Training-Free 的四大工程与理论短板，且仍可在单张 RTX 3060 / Colab GPU 上低成本跑通。
 
 ---
 
@@ -52,32 +60,35 @@ flowchart TD
     subgraph S2["System 2: RUA 顶层慢思考大脑 (~0.2-1 Hz, 按需唤醒)"]
         LLM["LLM / VLM ReAct 编排器"]
         SG["动态 3D 场景图记忆 (Dynamic 3D Scene Graph)"]
-        Pred["预期后置 3D 状态预测 (Expected Post-State)"]
+        Pred["预期后置 3D 状态预测 (ExpectedPostState)"]
         LLM <--> SG
         LLM --> Pred
     end
 
     S2 -->|"1. 显式几何任务: 导航 / 3D扫描 / 查记忆"| Tools["标准工具集 (Nav / RGB-D Scan / Memory)"]
     S2 -->|"2. 精细接触任务: 下发原子子指令"| Arb
+    S2 -.->|"改进2: 恢复成功轨迹蒸馏 (POST /v1/vla/distill)"| Res
 
     subgraph Arb["毫秒级共形仲裁门控 (Conformal Arbitrator, <2ms, 非大模型)"]
-        Score["多模态非一致性分数 S_t = 3D预测-观测残差 + VLA动作方差 + 视觉偏离"]
-        Mart["在线共形 / E-Value 鞅检验 (M_t <= 1/alpha ?)"]
-        Attr["分层故障归因 (感知 / 轨迹 / 环境拓扑)"]
+        Score["改进1: DecisionCriticalScorer 关键态加权非一致性分数"]
+        Mart["严格留出在线共形 / E-Value 鞅检验 (M_t <= 1/alpha ?)"]
+        Attr["分层故障归因 (感知 / 轨迹 / 3D拓扑)"]
         Score --> Mart
-        Mart -->|"越界 (M_t > 1/alpha): 刹车中断"| Attr
+        Mart -->|"越界 (M_t >= 1/alpha): 刹车中断"| Attr
     end
 
     Pred -.->|"预期 3D 状态"| Score
-    Mart -->|"正常 (M_t <= 1/alpha): 放行高频自主执行"| S1
+    Mart -->|"正常 (M_t < 1/alpha): 放行高频自主执行"| S1
 
-    subgraph S1["System 1: 高频执行层 (10-50 Hz 快反应小脑)"]
-        VLA["轻量 VLA 原子执行器 (SmolVLA / OpenVLA / π0.5 仅底层 VLM+Action Expert)"]
+    subgraph S1["System 1: 冻结 VLA + 超轻量残差与异步安全执行 (10-50 Hz)"]
+        VLA["冻结 VLA 底座 (SmolVLA / OpenVLA / π0.5 底层)"]
+        Res["改进2: ResidualActionAdapter (a = a_VLA + beta * delta)"]
+        Async["改进3: AsyncChunkExecutor 后台预取 + PhysicsSafetyFilter"]
         Ctrl["物理机器人 / MuJoCo / LIBERO / RoboCasa"]
-        VLA --> Ctrl
+        VLA --> Res --> Async --> Ctrl
     end
 
-    Ctrl -->|"实时 RGB-D 观测 + 本体状态 + 动作采样分布"| Score
+    Ctrl -->|"实时 RGB-D 观测 + 本体状态 + 多样本动作方差"| Score
     Tools --> Ctrl
     Attr -->|"最小代价恢复指令 + 失败诊断报告"| S2
 ```
@@ -106,11 +117,11 @@ flowchart TD
 - 定义双系统 POMDP 交互过程：高层符号/3D 场景图状态 $\mathcal{G}_t$、底层连续控制策略 $\pi_{\text{VLA}}$、运行时扰动分布 $\mathcal{P}_{\text{shift}}$（静态干扰物 + 动态环境变化 + 传感器退化）。
 - 定义双目标优化：在严格满足漏检失败风险上界 $\mathbb{P}(\text{Missed Failure}) \le \alpha$ 的前提下，最小化端到端任务墙钟延迟与慢速 System 2 调用次数。
 
-### 4. Methodology（约 2.2 页）
-- **4.1 Dynamic 3D Scene Graph & Skill Abstraction**（对应仓库 `scene_graph.py` + `skill_registry.py`）
-- **4.2 Multimodal Nonconformity Scoring**（3D 预期-观测几何/语义残差 + VLA 动作块不确定性）
-- **4.3 Distribution-Free Sequential Conformal Arbitrator**（标定流程、鞅检验统计量、理论安全界 Theorem 1 + 证明放附录）
-- **4.4 Attribution-Guided Minimal-Intervention Recovery**（视觉视角调整 / 轨迹局部回退 / 3D 场景图失效重规划三层恢复策略）
+### 4. Methodology（约 2.4 页）
+- **4.1 Dynamic 3D Scene Graph & Predictive-Coding Residual**（`scene_graph.py` + `ExpectedPostState` + `compute_3d_residual()`）
+- **4.2 Decision-Critical Learned Nonconformity & Conformal Martingale Arbitrator**（改进 1：`DecisionCriticalScorer` 独立训练 + 严格留出 `ConformalArbitrator` 标定、Vovk-Shafer 幂鞅检验与 Theorem 1 有限样本界）
+- **4.3 Attribution-Guided Minimal-Intervention Recovery & Fast-Weight Residual Distillation**（改进 2：三层归因恢复策略 + `ResidualActionAdapter` 在线快权重残差蒸馏，门控 $\beta=0$ 零遗忘）
+- **4.4 Asynchronous Chunk Prefetching & Sub-ms Physics Safety Filter**（改进 3：`AsyncChunkExecutor` 后台预取时间集成 + `PhysicsSafetyFilter` 速度/加速度物理盾）
 
 ### 5. Experiments（约 2.3 页）
 - **5.1 Benchmarks & Implementation Details**
@@ -118,11 +129,13 @@ flowchart TD
   - **副榜：`RoboCasa`**（长程厨房移动操作：拿放、开柜/抽屉、动态重排）
   - **System 1 底座**：`SmolVLA` / `OpenVLA-OFT`（经 `pi05_agent_runtime` Client-Server 架构解耦调用）；**System 2 底座**：开源 Qwen-VL / 商用 VLM。
 - **5.2 Main Results（Table 1 & Table 2）**
-  - 对比：纯 VLA、纯 2D RUA、固定阈值双系统、无恢复 RUA+VLA、Ours（不同风险水平 $\alpha \in \{0.05, 0.10, 0.20\}$）。
-- **5.3 Calibration & Risk-Latency Pareto Frontier（核心亮点图！）**
-  - 画出随着 $\alpha$ 变化，**实测漏检率严格低于理论红线 $y=\alpha$** 的标定验证图，以及 **Success Rate vs. Avg Latency / VLM Calls** 的帕累托前沿曲线！
+  - 对比：纯 VLA、固定阈值双系统、Split Conformal（无归因）、Ours（Martingale + 归因）、Ours Full（+ 关键态学习验证器 + 在线残差蒸馏）。
+- **5.3 Calibration, Risk-Latency Pareto & Test-Time Evolution（核心亮点图！）**
+  - ① 标定验证图：随 $\alpha$ 变化，**实测误报/漏检率严格贴合理论红线 $y=\alpha$**；
+  - ② Test-Time Evolution 曲线：随着部署轮数增加，残差蒸馏持续降低 System 2 唤醒次数与平均延迟；
+  - ③ 同步 vs 异步重叠执行（`AsyncChunkExecutor`）停顿延迟对比表。
 - **5.4 Ablation Studies（Table 3）**
-  - 拆解：去掉 3D 残差 / 去掉 VLA 不确定性 / 换回固定阈值 / 去掉归因直接全量重来 / 去掉动态场景图失效。
+  - 拆解：去掉关键态学习权重 / 去掉 3D 残差 / 去掉 VLA 多样本方差 / 去掉归因直接全量重来 / 去掉残差蒸馏 / 去掉异步预取与安全滤器。
 - **5.5 Qualitative Case Studies**
   - 展示 `LIBERO-Pro 2.0` 运行时扰动中断与归因恢复、以及 `RoboCasa` 动态挪动物体后的场景图失效重规划连环图。
 
@@ -135,12 +148,12 @@ flowchart TD
 
 | 论文核心模块 | 仓库对应位置 | 当前状态 | 下一步实操 |
 | --- | --- | --- | --- |
-| Dynamic 3D Scene Graph & SkillRegistry | `pi05_agent_application/scene_graph.py`, `skill_registry.py` | ✅ 基础骨架完成 | 补充 `ExpectedPostState` 3D 预测-观测残差计算 |
-| Conformal Arbitrator（核心理论创新） | `pi05_agent_application/conformal_arbitrator.py` *(待建)* | ⬜ 待实现 | 实现非一致性分数、标定分位数与在线鞅/E-Value 检验 |
-| System 1 VLA Client-Server Runtime | `pi05_agent_runtime/` | ✅ 通信协议与服务完成 | 在 3060 / 云端 GPU 上接通 `SmolVLA` / `OpenVLA` 真实推理 |
-| LIBERO & LIBERO-Pro 2.0 适配器 | `src/pi05_agent_benchmarks/libero_adapter.py` *(待建)* | ⬜ 待实现 | 封装 LIBERO/LIBERO-Pro 观测与动作接口，跑通首个 Baseline |
-| RoboCasa 适配器 | `src/pi05_agent_benchmarks/robocasa_adapter.py` *(待建)* | ⬜ 待实现 | 封装 RoboCasa 移动操作与铰接物体技能，跑长程泛化实验 |
-| 自动批量评测与图表脚本 | `scripts/run_eval_benchmark.py` *(待建)* | ⬜ 待实现 | 自动输出 JSONL 轨迹、标定验证曲线与 LaTeX 表格 |
+| Dynamic 3D Scene Graph & Predictive Residual | `pi05_agent_application/scene_graph.py`, `conformal_arbitrator.py` | ✅ 已实现 | 接入 LIBERO / RoboCasa 真实物体位姿与 RGB-D 观测 |
+| 改进 1：决策关键态验证器 + 共形鞅仲裁 | `pi05_agent_application/conformal_arbitrator.py` | ✅ 已实现（含严格留出标定） | 在真实 GPU Rollout 上采集标定集验证 Theorem 1 |
+| 改进 2：System 2→1 快权重残差蒸馏 | `pi05_agent_runtime/residual_adapter.py`, `server.py` (`/v1/vla/distill`) | ✅ 已实现 | 在真实重复扰动任务中采集多轮自进化曲线 |
+| 改进 3：异步重叠动作块与物理安全盾 | `pi05_agent_runtime/async_executor.py` | ✅ 已实现 | 与真实 `SmolVLA` GPU 服务端联调测端到端延迟 |
+| LIBERO & RoboCasa 统一基准适配层 | `src/pi05_agent_benchmarks/pi05_agent_benchmarks/env_adapter.py` | ✅ 统一协议完成 | 在 GPU 机器安装 `libero`/`robocasa` 后直接挂接实跑 |
+| 批量评测、JSONL 落盘与图表自动生成 | `src/pi05_agent_benchmarks/pi05_agent_benchmarks/metrics.py`, `scripts/run_eval_benchmark.py` | ✅ 已实现（含合成压力测试） | 切换为真实 LIBERO-Pro 2.0 / RoboCasa 评测循环 |
 
 ---
 
@@ -149,10 +162,13 @@ flowchart TD
 - **RUA 代表作**：
   - OpenRUA: [arXiv:2610.02459](https://arxiv.org/abs/2610.02459)
   - Democratizing Robot-Use Agents (`uni-robot-agent`): [arXiv:2611.01560](https://arxiv.org/abs/2611.01560)
-- **VLA 与底层策略**：
+- **VLA、测试时自适应与可靠性**：
   - SmolVLA: [arXiv:2506.01844](https://arxiv.org/abs/2506.01844) · [Hugging Face LeRobot](https://github.com/huggingface/lerobot)
   - $\pi_{0.5}$: [arXiv:2504.16054](https://arxiv.org/abs/2504.16054) · $\pi_0$: [arXiv:2410.24164](https://arxiv.org/abs/2410.24164)
   - OpenVLA: [arXiv:2406.09246](https://arxiv.org/abs/2406.09246)
+  - DiVeR（决策关键态验证器）: [arXiv:2610.04933](https://arxiv.org/abs/2610.04933)
+  - TTT-RM（测试时自适应验证）: [arXiv:2610.04701](https://arxiv.org/abs/2610.04701)
+  - RA-VLA（检索增强 VLA）: [arXiv:2608.25585](https://arxiv.org/abs/2608.25585)
 - **共形预测与不确定性量化**：
   - A Gentle Introduction to Conformal Prediction (Angelopoulos & Bates): [arXiv:2107.07511](https://arxiv.org/abs/2107.07511)
   - Evaluating Uncertainty and Quality of VLA-enabled Robots: [arXiv:2507.17049](https://arxiv.org/abs/2507.17049)

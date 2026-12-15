@@ -1,5 +1,15 @@
 """Application layer use cases, dynamic 3D scene graph, skill registry, and RUA harness."""
 
+from .conformal_arbitrator import (
+    ArbitrationDecision,
+    ConformalArbitrator,
+    DecisionCriticalScorer,
+    ExpectedPostState,
+    FailureAttribution,
+    NonconformitySignal,
+    RecoveryAction,
+    compute_3d_residual,
+)
 from .orchestrator import (
     DEFAULT_INSPECT_CATALOG,
     AgentOrchestrator,
@@ -21,16 +31,24 @@ from .world_memory import InMemoryWorldModel
 __all__ = [
     "DEFAULT_INSPECT_CATALOG",
     "AgentOrchestrator",
+    "ArbitrationDecision",
+    "ConformalArbitrator",
+    "DecisionCriticalScorer",
     "DeterministicRUAPolicy",
     "DynamicSceneGraph",
+    "ExpectedPostState",
+    "FailureAttribution",
     "InMemoryWorldModel",
     "InspectSceneUseCase",
     "NavigateToZoneUseCase",
+    "NonconformitySignal",
     "OpenAICompatibleRUAPolicy",
     "PickObjectUseCase",
     "RUAAgentRunner",
+    "RecoveryAction",
     "RobotToolRegistry",
     "SearchObjectUseCase",
     "SkillRegistry",
     "TaskCancelled",
+    "compute_3d_residual",
 ]

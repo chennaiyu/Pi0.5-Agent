@@ -30,10 +30,13 @@
 7. `execute_skill` — 受 `allow_manipulation` 与符号前置条件门控的通用技能调用（`pick`、`place` 及远端 VLA 技能）
 8. `manip_pick` — 向后兼容的单目标抓取工具
 
-## 三、Client-Server 推理协议（`pi05_agent_runtime`）
+## 三、Client-Server 推理协议与双系统桥接（`pi05_agent_runtime` & `conformal_arbitrator`）
 
-- `GET /health`：返回模型元信息（`backend`、`model_name`、`device`、`action_horizon`）
-- `POST /v1/vla/act`：接收 `VLAActionRequest`（子指令 + Base64 图像 + 本体/目标位姿），返回 `VLAActionResponse`（连续 `action_chunk` + 置信度 + 耗时）
+- `GET /health`：返回模型元信息（`backend`、`model_name`、`device`、`action_horizon`）及当前已蒸馏残差样本数 `residual_demos`。
+- `POST /v1/vla/act`：接收 `VLAActionRequest`（子指令 + Base64 图像 + 本体/目标位姿 + 多样本采样数 `num_samples`），返回 `VLAActionResponse`（残差校正后的连续 `action_chunk` + `action_variance` + `visual_drift` + 置信度 + 耗时）。
+- `POST /v1/vla/distill`：接收 `RecoveryDistillRequest`（上下文键 + 状态特征 + System 2 验证通过的恢复动作残差），毫秒级更新 `ResidualActionAdapter` 快权重（未见上下文 $\beta=0$ 零退化）。
+- `ConformalArbitrator` + `DecisionCriticalScorer`（`pi05_agent_application/conformal_arbitrator.py`）：联合 `visual_drift`、`action_variance` 与 `compute_3d_residual()`，通过严格留出标定的 E-Value 共形鞅进行毫秒级中断与分层故障归因。
+- `AsyncChunkExecutor` + `PhysicsSafetyFilter`（`pi05_agent_runtime/async_executor.py`）：后台预取重叠隐藏远程 RPC 延迟，并施加亚毫秒速度/旋转/加速度安全限幅。
 - 客户端 `RemoteRuntimeClient` & `RemoteVLASkillAdapter` 内置超时与确定性降级。
 
 ## 四、当前可实现的 5 类核心任务

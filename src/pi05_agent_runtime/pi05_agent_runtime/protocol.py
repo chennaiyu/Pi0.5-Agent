@@ -14,7 +14,7 @@ class ModelMetadata:
     device: str = "cpu"
     action_horizon: int = 8
     action_dim: int = 7
-    version: str = "0.1.0"
+    version: str = "0.2.0"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -29,12 +29,14 @@ class ModelMetadata:
 
 @dataclass(frozen=True)
 class VLAActionRequest:
-    """Client-to-Server request for System 1 VLA continuous action-chunk prediction."""
+    """Client-to-Server request for System 1 VLA action-chunk + uncertainty prediction."""
 
     instruction: str
     image_b64: str = ""
     proprioception: tuple[float, ...] = ()
     target_pose_map: tuple[float, float, float] | None = None
+    num_samples: int = 1
+    seed: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -42,6 +44,8 @@ class VLAActionRequest:
             "image_b64": self.image_b64,
             "proprioception": list(self.proprioception),
             "target_pose_map": list(self.target_pose_map) if self.target_pose_map else None,
+            "num_samples": self.num_samples,
+            "seed": self.seed,
         }
 
     @classmethod
@@ -51,21 +55,26 @@ class VLAActionRequest:
         pose: tuple[float, float, float] | None = None
         if isinstance(raw_pose, Sequence) and len(raw_pose) == 3:
             pose = (float(raw_pose[0]), float(raw_pose[1]), float(raw_pose[2]))
+        raw_seed = data.get("seed")
         return cls(
             instruction=str(data.get("instruction", "")),
             image_b64=str(data.get("image_b64", "")),
             proprioception=tuple(float(v) for v in raw_prop),
             target_pose_map=pose,
+            num_samples=max(1, int(data.get("num_samples", 1))),
+            seed=int(raw_seed) if raw_seed is not None else None,
         )
 
 
 @dataclass(frozen=True)
 class VLAActionResponse:
-    """Server-to-Client response carrying predicted action chunk and timing telemetry."""
+    """Server-to-Client response carrying action chunk, uncertainty telemetry, and timing."""
 
     ok: bool
     action_chunk: tuple[tuple[float, ...], ...] = ()
     confidence: float = 0.0
+    action_variance: float = 0.0
+    visual_drift: float = 0.0
     latency_ms: float = 0.0
     metadata: Mapping[str, Any] = field(default_factory=dict)
     error: str = ""
@@ -75,6 +84,8 @@ class VLAActionResponse:
             "ok": self.ok,
             "action_chunk": [list(step) for step in self.action_chunk],
             "confidence": self.confidence,
+            "action_variance": self.action_variance,
+            "visual_drift": self.visual_drift,
             "latency_ms": self.latency_ms,
             "metadata": dict(self.metadata),
             "error": self.error,
@@ -90,7 +101,35 @@ class VLAActionResponse:
             ok=bool(data.get("ok", False)),
             action_chunk=chunk,
             confidence=float(data.get("confidence", 0.0)),
+            action_variance=float(data.get("action_variance", 0.0)),
+            visual_drift=float(data.get("visual_drift", 0.0)),
             latency_ms=float(data.get("latency_ms", 0.0)),
             metadata=meta,
             error=str(data.get("error", "")),
+        )
+
+
+@dataclass(frozen=True)
+class RecoveryDistillRequest:
+    """System 2 -> System 1 distillation payload carrying a verified recovery action delta."""
+
+    context_key: str
+    feature: tuple[float, ...]
+    action_delta: tuple[float, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "context_key": self.context_key,
+            "feature": list(self.feature),
+            "action_delta": list(self.action_delta),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RecoveryDistillRequest:
+        raw_feat = data.get("feature") or []
+        raw_delta = data.get("action_delta") or []
+        return cls(
+            context_key=str(data.get("context_key", "default")),
+            feature=tuple(float(v) for v in raw_feat),
+            action_delta=tuple(float(v) for v in raw_delta),
         )

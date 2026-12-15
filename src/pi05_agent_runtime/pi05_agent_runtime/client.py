@@ -13,7 +13,7 @@ import numpy.typing as npt
 from pi05_agent_core.domain import ReasonCode, SkillOutcome
 from pi05_agent_core.ports import SkillPort
 
-from .protocol import VLAActionRequest, VLAActionResponse
+from .protocol import RecoveryDistillRequest, VLAActionRequest, VLAActionResponse
 
 
 class RemoteRuntimeClient:
@@ -63,6 +63,22 @@ class RemoteRuntimeClient:
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
             return VLAActionResponse(ok=False, error=f"runtime server unavailable: {exc}")
 
+    def distill_recovery(self, request: RecoveryDistillRequest) -> dict[str, Any] | None:
+        """Push a verified System 2 recovery correction to the server's fast-weight residual adapter."""
+        body = json.dumps(request.to_dict()).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/vla/distill",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data if isinstance(data, dict) else None
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            return None
+
 
 class RemoteVLASkillAdapter:
     """SkillPort executing System 1 VLA chunks via RemoteRuntimeClient with deterministic fallback."""
@@ -72,11 +88,13 @@ class RemoteVLASkillAdapter:
         *,
         client: RemoteRuntimeClient,
         skill_name: str = "pick",
+        num_samples: int = 4,
         image_provider: Callable[[], npt.NDArray[np.uint8]] | None = None,
         fallback_skill: SkillPort | None = None,
     ) -> None:
         self._client = client
         self._skill_name = skill_name
+        self._num_samples = max(1, num_samples)
         self._image_provider = image_provider
         self._fallback = fallback_skill
 
@@ -119,6 +137,7 @@ class RemoteVLASkillAdapter:
                 instruction=instruction,
                 image_b64=image_b64,
                 target_pose_map=pose,
+                num_samples=self._num_samples,
             )
         )
         if not resp.ok or not resp.action_chunk:
@@ -147,6 +166,9 @@ class RemoteVLASkillAdapter:
             meta = dict(fb_exec.metadata)
             meta["vla_steps"] = len(resp.action_chunk)
             meta["vla_latency_ms"] = resp.latency_ms
+            meta["vla_confidence"] = resp.confidence
+            meta["action_variance"] = resp.action_variance
+            meta["visual_drift"] = resp.visual_drift
             meta["vla_backend"] = resp.metadata.get("backend", "remote")
             return SkillOutcome(
                 success=fb_exec.success,
@@ -165,6 +187,8 @@ class RemoteVLASkillAdapter:
                 "vla_steps": len(resp.action_chunk),
                 "vla_latency_ms": resp.latency_ms,
                 "vla_confidence": resp.confidence,
+                "action_variance": resp.action_variance,
+                "visual_drift": resp.visual_drift,
                 "vla_backend": resp.metadata.get("backend", "remote"),
             },
         )

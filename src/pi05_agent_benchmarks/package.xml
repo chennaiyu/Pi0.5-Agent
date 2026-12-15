@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>pi05_agent_benchmarks</name>
+  <version>0.1.0</version>
+  <description>Unified benchmark adapters (LIBERO/LIBERO-Pro, RoboCasa) and JSONL evaluation metrics.</description>
+  <maintainer email="maintainer@example.com">pi05_agent maintainers</maintainer>
+  <license>Apache-2.0</license>
+  <depend>pi05_agent_core</depend>
+  <depend>pi05_agent_application</depend>
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
