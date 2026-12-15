@@ -133,3 +133,120 @@ class AgentCapabilities:
     capabilities: tuple[str, ...]
     enabled_tools: tuple[str, ...]
     manipulation_allowed: bool = False
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """JSON-Schema tool specification exposed by the RUA Robot Harness."""
+
+    name: str
+    description: str
+    parameters_schema: Mapping[str, Any]
+    requires_navigation: bool = False
+    requires_manipulation: bool = False
+
+    def to_openai_tool(self) -> dict[str, Any]:
+        """Export tool definition in standard OpenAI/Qwen/DeepSeek function-calling format."""
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": dict(self.parameters_schema),
+            },
+        }
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    """Single structured tool invocation proposed by an RUA policy."""
+
+    call_id: str
+    name: str
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """Structured outcome returned to the RUA policy after tool execution."""
+
+    call_id: str
+    name: str
+    success: bool
+    output: Mapping[str, Any] = field(default_factory=dict)
+    error: str = ""
+    latency_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class AgentStep:
+    """Auditable ReAct step capturing policy thought, tool call, and tool result."""
+
+    step_index: int
+    thought: str
+    tool_call: ToolCall | None = None
+    tool_result: ToolResult | None = None
+
+
+@dataclass(frozen=True)
+class PolicyDecision:
+    """Next action returned by an RUAPolicyPort (either a tool call or task termination)."""
+
+    thought: str
+    tool_call: ToolCall | None = None
+    finish: bool = False
+    success: bool = False
+    reason: ReasonCode = ReasonCode.SUCCESS
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class RUARunMetrics:
+    """Quantitative metrics collected during a RUA episode for benchmarking and ablation."""
+
+    total_steps: int
+    tool_calls: int
+    policy_calls: int
+    total_latency_ms: float
+    memory_hits: int = 0
+    memory_invalidations: int = 0
+    recoveries: int = 0
+
+
+@dataclass(frozen=True)
+class RUARunResult:
+    """Full output of an RUA episode including domain TaskResult, ReAct trace, and metrics."""
+
+    task_result: TaskResult
+    trace: tuple[AgentStep, ...]
+    metrics: RUARunMetrics
+
+
+class RelationType(str, Enum):
+    """Spatial and semantic relation types in a dynamic 3D scene graph."""
+
+    ON = "ON"
+    INSIDE = "INSIDE"
+    HOLDING = "HOLDING"
+    NEAR = "NEAR"
+
+
+@dataclass(frozen=True)
+class SceneEdge:
+    """Directed relation edge between entities in the 3D scene graph."""
+
+    source_id: str
+    relation: RelationType
+    target_id: str
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class SkillOutcome:
+    """Structured result returned by any pluggable SkillPort execution."""
+
+    success: bool
+    skill_name: str
+    detail: str = ""
+    postcondition_verified: bool = False
+    metadata: Mapping[str, Any] = field(default_factory=dict)

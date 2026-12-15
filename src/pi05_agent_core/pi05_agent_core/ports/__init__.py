@@ -5,7 +5,9 @@ from .ports import (
     IntentClassifier,
     ManipulationPort,
     NavigationPort,
+    RUAPolicyPort,
     SearchPlanner,
+    SkillPort,
     VisionPort,
     WorldMemoryPort,
 )
@@ -17,7 +19,9 @@ __all__ = [
     "IntentClassifier",
     "ManipulationPort",
     "NavigationPort",
+    "RUAPolicyPort",
     "SearchPlanner",
+    "SkillPort",
     "VisionPort",
     "WorldMemoryPort",
 ]

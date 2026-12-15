@@ -1,0 +1,96 @@
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class ModelMetadata:
+    """Metadata describing the loaded inference model on the runtime server."""
+
+    backend: str
+    model_name: str
+    device: str = "cpu"
+    action_horizon: int = 8
+    action_dim: int = 7
+    version: str = "0.1.0"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "model_name": self.model_name,
+            "device": self.device,
+            "action_horizon": self.action_horizon,
+            "action_dim": self.action_dim,
+            "version": self.version,
+        }
+
+
+@dataclass(frozen=True)
+class VLAActionRequest:
+    """Client-to-Server request for System 1 VLA continuous action-chunk prediction."""
+
+    instruction: str
+    image_b64: str = ""
+    proprioception: tuple[float, ...] = ()
+    target_pose_map: tuple[float, float, float] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "instruction": self.instruction,
+            "image_b64": self.image_b64,
+            "proprioception": list(self.proprioception),
+            "target_pose_map": list(self.target_pose_map) if self.target_pose_map else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VLAActionRequest:
+        raw_prop = data.get("proprioception") or []
+        raw_pose = data.get("target_pose_map")
+        pose: tuple[float, float, float] | None = None
+        if isinstance(raw_pose, Sequence) and len(raw_pose) == 3:
+            pose = (float(raw_pose[0]), float(raw_pose[1]), float(raw_pose[2]))
+        return cls(
+            instruction=str(data.get("instruction", "")),
+            image_b64=str(data.get("image_b64", "")),
+            proprioception=tuple(float(v) for v in raw_prop),
+            target_pose_map=pose,
+        )
+
+
+@dataclass(frozen=True)
+class VLAActionResponse:
+    """Server-to-Client response carrying predicted action chunk and timing telemetry."""
+
+    ok: bool
+    action_chunk: tuple[tuple[float, ...], ...] = ()
+    confidence: float = 0.0
+    latency_ms: float = 0.0
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "action_chunk": [list(step) for step in self.action_chunk],
+            "confidence": self.confidence,
+            "latency_ms": self.latency_ms,
+            "metadata": dict(self.metadata),
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VLAActionResponse:
+        raw_chunk = data.get("action_chunk") or []
+        chunk = tuple(tuple(float(x) for x in row) for row in raw_chunk if isinstance(row, Sequence))
+        raw_meta = data.get("metadata")
+        meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        return cls(
+            ok=bool(data.get("ok", False)),
+            action_chunk=chunk,
+            confidence=float(data.get("confidence", 0.0)),
+            latency_ms=float(data.get("latency_ms", 0.0)),
+            metadata=meta,
+            error=str(data.get("error", "")),
+        )

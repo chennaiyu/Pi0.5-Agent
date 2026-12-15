@@ -56,6 +56,9 @@ class MuJoCoSimWorld:
         self._status_text = "INIT"
         self._overlays: tuple[DetectionOverlay, ...] = ()
         self._last_verified_frame: npt.NDArray[np.uint8] | None = None
+        self._held_body_id: int | None = None
+        self._held_body_name: str | None = None
+        self._initial_body_pos = self.model.body_pos.copy()
         self._step_counter = 0
 
         self._head_cam_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_CAMERA, "head_cam")
@@ -86,6 +89,9 @@ class MuJoCoSimWorld:
 
     def reset(self) -> None:
         """Reset simulation state to initial pose."""
+        self.model.body_pos[:] = self._initial_body_pos
+        self._held_body_id = None
+        self._held_body_name = None
         mujoco.mj_resetData(self.model, self.data)
         self.data.ctrl[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
@@ -277,8 +283,63 @@ class MuJoCoSimWorld:
         imageio.imwrite(str(path), img)
         return path
 
+    @property
+    def held_object_name(self) -> str | None:
+        return self._held_body_name
+
+    def find_nearest_graspable_body(
+        self, x: float, y: float, z: float, *, max_dist_m: float = 0.45
+    ) -> str | None:
+        """Locate the closest graspable tabletop object body to a 3D observation."""
+        graspable = ("red_cup", "blue_bottle", "green_apple", "yellow_box", "red_book")
+        best_name: str | None = None
+        best_dist = max_dist_m
+        for name in graspable:
+            bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, name)
+            if bid < 0:
+                continue
+            bx, by, bz = self.model.body_pos[bid]
+            dist = math.sqrt((bx - x) ** 2 + (by - y) ** 2 + (bz - z) ** 2)
+            if dist <= best_dist:
+                best_dist = dist
+                best_name = name
+        return best_name
+
+    def pickup_object(self, body_name: str) -> bool:
+        """Attach a graspable tabletop body to the robot's front carry pose."""
+        bid = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, body_name)
+        if bid < 0:
+            return False
+        self._held_body_id = bid
+        self._held_body_name = body_name
+        self._sync_held_body_pose()
+        mujoco.mj_forward(self.model, self.data)
+        return True
+
+    def place_held_object(
+        self, x: float, y: float, z: float
+    ) -> tuple[str, tuple[float, float, float]] | None:
+        """Release the currently held body onto target world coordinates (x, y, z)."""
+        if self._held_body_id is None or self._held_body_name is None:
+            return None
+        name = self._held_body_name
+        self.model.body_pos[self._held_body_id] = np.array([x, y, z], dtype=np.float64)
+        self._held_body_id = None
+        self._held_body_name = None
+        mujoco.mj_forward(self.model, self.data)
+        return name, (round(x, 3), round(y, 3), round(z, 3))
+
+    def _sync_held_body_pose(self) -> None:
+        if self._held_body_id is None:
+            return
+        rx, ry, ryaw = self.get_robot_pose()
+        carry_x = rx + 0.30 * math.cos(ryaw)
+        carry_y = ry + 0.30 * math.sin(ryaw)
+        self.model.body_pos[self._held_body_id] = np.array([carry_x, carry_y, 0.72], dtype=np.float64)
+
     def _step_physics(self) -> None:
         mujoco.mj_step(self.model, self.data)
+        self._sync_held_body_pose()
         self._step_counter += 1
         if self._viewer is not None and self._step_counter % 4 == 0:
             self._viewer.sync()

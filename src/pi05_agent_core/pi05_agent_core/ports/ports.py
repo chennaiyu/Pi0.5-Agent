@@ -1,14 +1,19 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Protocol
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
 
 from ..domain import (
+    AgentCapabilities,
+    AgentStep,
+    PolicyDecision,
     SearchCandidate,
+    SkillOutcome,
     TargetObservation,
     TargetSpec,
     TaskFeedback,
     TaskType,
+    ToolSpec,
 )
 
 
@@ -38,6 +43,26 @@ class ManipulationPort(Protocol):
     def pick(self, observation: TargetObservation, timeout_s: float) -> bool: ...
 
 
+class SkillPort(Protocol):
+    """Generalized pluggable robot skill interface (pick, place, open, push, VLA skill, etc.)."""
+
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def description(self) -> str: ...
+
+    @property
+    def parameters_schema(self) -> Mapping[str, Any]: ...
+
+    @property
+    def requires_manipulation(self) -> bool: ...
+
+    def execute(
+        self, arguments: Mapping[str, Any], timeout_s: float
+    ) -> SkillOutcome: ...
+
+
 class WorldMemoryPort(Protocol):
     """Short-term spatial memory mapping observed targets to zones and 3D poses."""
 
@@ -47,7 +72,22 @@ class WorldMemoryPort(Protocol):
         self, target: TargetSpec, max_age_s: float
     ) -> tuple[str, TargetObservation] | None: ...
 
+    def invalidate(self, zone: str, label: str) -> int: ...
+
     def snapshot(self) -> Sequence[tuple[str, TargetObservation]]: ...
+
+
+class RUAPolicyPort(Protocol):
+    """High-level RUA reasoning policy selecting tool calls or terminating the episode."""
+
+    def decide(
+        self,
+        *,
+        goal: str,
+        tool_specs: Sequence[ToolSpec],
+        trace: Sequence[AgentStep],
+        capabilities: AgentCapabilities,
+    ) -> PolicyDecision: ...
 
 
 class EventSink(Protocol):

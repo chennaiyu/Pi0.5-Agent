@@ -13,6 +13,7 @@ for pkg in (
     "pi05_agent_application",
     "pi05_agent_navigation",
     "pi05_agent_perception",
+    "pi05_agent_runtime",
     "pi05_agent_sim",
 ):
     pkg_dir = str(REPO_ROOT / "src" / pkg)
@@ -25,8 +26,15 @@ from pi05_agent_application.orchestrator import (
     NavigateToZoneUseCase,
     PickObjectUseCase,
 )
+from pi05_agent_application.rua_harness import (
+    DeterministicRUAPolicy,
+    OpenAICompatibleRUAPolicy,
+    RobotToolRegistry,
+    RUAAgentRunner,
+)
+from pi05_agent_application.scene_graph import DynamicSceneGraph
 from pi05_agent_application.search_object import SearchObjectUseCase
-from pi05_agent_application.world_memory import InMemoryWorldModel
+from pi05_agent_application.skill_registry import SkillRegistry
 from pi05_agent_core.domain import (
     SafetyPolicy,
     SearchCandidate,
@@ -46,9 +54,12 @@ from pi05_agent_perception.open_vocab_detectors import (
     UltralyticsYOLOWorldDetector,
 )
 from pi05_agent_perception.temporal_verifier import TemporalConsistencyVerifier
+from pi05_agent_runtime.client import RemoteRuntimeClient, RemoteVLASkillAdapter
 from pi05_agent_sim.mujoco_adapters import (
     MuJoCoManipulationAdapter,
     MuJoCoNavigationAdapter,
+    MuJoCoPickSkill,
+    MuJoCoPlaceSkill,
     MuJoCoVisionAdapter,
 )
 from pi05_agent_sim.mujoco_world import MuJoCoSimWorld
@@ -134,7 +145,7 @@ def build_detector(mode: str, perc_cfg: dict[str, Any]) -> FrameDetector:
     raise ValueError(f"Unsupported detector mode: {mode}")
 
 
-def print_result(
+def print_orchestrator_result(
     orchestrator: AgentOrchestrator,
     goal: str,
     timeout_s: float,
@@ -156,15 +167,62 @@ def print_result(
     return result.success
 
 
+def print_rua_result(
+    runner: RUAAgentRunner,
+    goal: str,
+    timeout_s: float,
+    navigator: MuJoCoNavigationAdapter,
+) -> bool:
+    navigator.visited.clear()
+    request = TaskRequest(natural_language_goal=goal, timeout_s=timeout_s)
+    run_res = runner.run(request)
+    res = run_res.task_result
+
+    print("\n=== RUA ReAct Trace ===")
+    for step in run_res.trace:
+        print(f"  Step {step.step_index:02d} | Thought: {step.thought}")
+        if step.tool_call is not None:
+            print(f"           | Call   : {step.tool_call.name}({dict(step.tool_call.arguments)})")
+        if step.tool_result is not None:
+            print(
+                f"           | Result : ok={step.tool_result.success} "
+                f"({step.tool_result.latency_ms:.1f}ms) {dict(step.tool_result.output)}"
+            )
+
+    print("\n=== RUA Task Result & Metrics ===")
+    print(f"success={res.success} reason={res.reason.value} detail={res.detail}")
+    print(f"visited_waypoints={navigator.visited}")
+    m = run_res.metrics
+    print(
+        f"metrics: steps={m.total_steps} tool_calls={m.tool_calls} policy_calls={m.policy_calls} "
+        f"latency_ms={m.total_latency_ms:.1f} memory_hits={m.memory_hits} "
+        f"memory_invalidations={m.memory_invalidations} recoveries={m.recoveries}"
+    )
+    return res.success
+
+
 def main() -> int:
     parser_cli = argparse.ArgumentParser(
-        description="Run pi05_agent multi-task closed-loop autonomy in MuJoCo simulation."
+        description="Run pi05_agent multi-task or RUA tool-calling autonomy in MuJoCo."
     )
     parser_cli.add_argument(
         "--goal",
         type=str,
         default="找红色杯子",
-        help="Natural language instruction (find object / go to room / inspect scene / pick object).",
+        help="Natural language instruction (single or multi-step compound goal).",
+    )
+    parser_cli.add_argument(
+        "--mode",
+        type=str,
+        choices=["rua", "orchestrator"],
+        default="rua",
+        help="Execution engine: 'rua' (ReAct tool-calling harness) or 'orchestrator' (typed use cases).",
+    )
+    parser_cli.add_argument(
+        "--max-steps",
+        type=int,
+        default=24,
+        help="Maximum ReAct steps in RUA mode.",
     )
     parser_cli.add_argument(
         "--config",
@@ -192,7 +250,7 @@ def main() -> int:
     parser_cli.add_argument(
         "--show-capabilities",
         action="store_true",
-        help="Print runtime AgentCapabilities and exit.",
+        help="Print runtime AgentCapabilities / RUA Tool Specs and exit.",
     )
     parser_cli.add_argument(
         "--show-feedback",
@@ -219,12 +277,18 @@ def main() -> int:
     parser_cli.add_argument(
         "--use-llm",
         action="store_true",
-        help="Enable OpenAI-compatible LLM goal parser (requires OPENAI_API_KEY; falls back safely).",
+        help="Enable OpenAI-compatible LLM policy/parser (requires OPENAI_API_KEY; falls back safely).",
     )
     parser_cli.add_argument(
         "--use-vlm",
         action="store_true",
         help="Enable VLM secondary verification on top of primary detector.",
+    )
+    parser_cli.add_argument(
+        "--runtime-url",
+        type=str,
+        default=None,
+        help="Optional remote GPU inference server URL (e.g. http://127.0.0.1:8090) for VLA pick skill.",
     )
     args = parser_cli.parse_args()
 
@@ -296,9 +360,52 @@ def main() -> int:
             min_confidence=min_confidence,
         )
         manipulation = MuJoCoManipulationAdapter(world)
-        memory = InMemoryWorldModel()
+        memory = DynamicSceneGraph()
         events = ConsoleAuditSink()
         feedback = ConsoleFeedbackSink(verbose=args.show_feedback)
+
+        skills = SkillRegistry(scene_graph=memory, safety=safety)
+        local_pick = MuJoCoPickSkill(manipulation, memory)
+        if args.runtime_url:
+            remote_client = RemoteRuntimeClient(args.runtime_url)
+            skills.register(
+                RemoteVLASkillAdapter(
+                    client=remote_client,
+                    skill_name="pick",
+                    image_provider=lambda: world.capture_head_frame().rgb,
+                    fallback_skill=local_pick,
+                )
+            )
+        else:
+            skills.register(local_pick)
+        skills.register(MuJoCoPlaceSkill(world))
+
+        registry = RobotToolRegistry(
+            planner=planner,
+            navigator=navigator,
+            vision=vision,
+            memory=memory,
+            manipulation=manipulation,
+            skill_registry=skills,
+            safety=safety,
+            min_confidence=min_confidence,
+        )
+        det_policy = DeterministicRUAPolicy(rule_parser)
+        rua_policy = (
+            OpenAICompatibleRUAPolicy(
+                fallback=det_policy,
+                model=str(perc_cfg.get("llm_model", "gpt-4o-mini")),
+            )
+            if args.use_llm
+            else det_policy
+        )
+        rua_runner = RUAAgentRunner(
+            registry=registry,
+            policy=rua_policy,
+            events=events,
+            feedback=feedback,
+            max_steps=args.max_steps,
+        )
 
         search_uc = SearchObjectUseCase(
             parser=goal_parser,
@@ -312,53 +419,50 @@ def main() -> int:
             feedback=feedback,
             memory_ttl_s=safety.memory_ttl_s,
         )
-        nav_uc = NavigateToZoneUseCase(
-            parser=goal_parser,
-            planner=planner,
-            navigator=navigator,
-            events=events,
-            feedback=feedback,
-            safety=safety,
-        )
-        inspect_uc = InspectSceneUseCase(
-            parser=goal_parser,
-            planner=planner,
-            navigator=navigator,
-            vision=vision,
-            events=events,
-            memory=memory,
-            feedback=feedback,
-            min_confidence=min_confidence,
-        )
-        pick_uc = PickObjectUseCase(
-            search_use_case=search_uc,
-            manipulation=manipulation,
-            safety=safety,
-            events=events,
-            feedback=feedback,
-        )
         orchestrator = AgentOrchestrator(
             intent_classifier=classifier,
             search_use_case=search_uc,
-            navigate_use_case=nav_uc,
-            inspect_use_case=inspect_uc,
-            pick_use_case=pick_uc,
+            navigate_use_case=NavigateToZoneUseCase(
+                parser=goal_parser,
+                planner=planner,
+                navigator=navigator,
+                events=events,
+                feedback=feedback,
+                safety=safety,
+            ),
+            inspect_use_case=InspectSceneUseCase(
+                parser=goal_parser,
+                planner=planner,
+                navigator=navigator,
+                vision=vision,
+                events=events,
+                memory=memory,
+                feedback=feedback,
+                min_confidence=min_confidence,
+            ),
+            pick_use_case=PickObjectUseCase(
+                search_use_case=search_uc,
+                manipulation=manipulation,
+                safety=safety,
+                events=events,
+                feedback=feedback,
+            ),
             safety=safety,
-            enabled_tools=(f"detector:{detector_mode}", "sim:mujoco", "memory:in_memory"),
+            enabled_tools=(f"detector:{detector_mode}", "sim:mujoco", "memory:dynamic_3d"),
         )
 
         if args.show_capabilities:
-            caps = orchestrator.get_capabilities()
-            print("=== Agent Capabilities ===")
-            print(f"capabilities={caps.capabilities}")
-            print(f"enabled_tools={caps.enabled_tools}")
-            print(f"manipulation_allowed={caps.manipulation_allowed}")
+            print("=== RUA Harness Capabilities ===")
+            print(registry.get_capabilities())
+            print("\nExposed JSON-Schema Tools:")
+            for spec in registry.tool_specs:
+                print(f"  - {spec.name}: {spec.description}")
             return 0
 
         timeout_s = float(search_cfg.get("timeout_s", 120.0))
 
         if args.interactive:
-            print("=== pi05_agent Interactive MuJoCo Session ===")
+            print(f"=== pi05_agent Interactive Session (mode={args.mode}) ===")
             print("Commands: natural language goal | 'memory' | 'capabilities' | 'quit'")
             while True:
                 try:
@@ -368,20 +472,33 @@ def main() -> int:
                 if not line or line.lower() in {"quit", "exit", "q"}:
                     break
                 if line.lower() == "capabilities":
-                    print(orchestrator.get_capabilities())
+                    print(registry.get_capabilities())
                     continue
                 if line.lower() == "memory":
                     snap_mem = memory.snapshot()
                     print(f"Stored objects ({len(snap_mem)}):")
                     for zone, obs in snap_mem:
-                        print(f"  - [{zone}] {obs.label} conf={obs.confidence:.2f} pos=({obs.x:.2f},{obs.y:.2f},{obs.z:.2f})")
+                        decayed = memory.decayed_confidence(obs)
+                        print(
+                            f"  - [{zone}] {obs.label} conf={obs.confidence:.2f} "
+                            f"(decayed={decayed:.2f}) pos=({obs.x:.2f},{obs.y:.2f},{obs.z:.2f})"
+                        )
                     continue
-                print_result(orchestrator, line, timeout_s, navigator)
+                if args.mode == "rua":
+                    print_rua_result(rua_runner, line, timeout_s, navigator)
+                else:
+                    print_orchestrator_result(orchestrator, line, timeout_s, navigator)
             ok = True
         else:
-            print("=== pi05_agent MuJoCo Closed-Loop Demo ===")
-            print(f"Goal: {args.goal} | Detector: {detector_mode} | allow_manipulation={safety.allow_manipulation}")
-            ok = print_result(orchestrator, args.goal, timeout_s, navigator)
+            print(
+                f"=== pi05_agent Demo (mode={args.mode}, detector={detector_mode}, "
+                f"allow_manipulation={safety.allow_manipulation}) ==="
+            )
+            print(f"Goal: {args.goal}")
+            if args.mode == "rua":
+                ok = print_rua_result(rua_runner, args.goal, timeout_s, navigator)
+            else:
+                ok = print_orchestrator_result(orchestrator, args.goal, timeout_s, navigator)
 
         if args.record is not None:
             saved = world.save_video(args.record)

@@ -27,6 +27,7 @@ pythonpath = [
     "src/pi05_agent_application",
     "src/pi05_agent_navigation",
     "src/pi05_agent_perception",
+    "src/pi05_agent_runtime",
     "src/pi05_agent_sim",
 ]
 testpaths = ["tests"]
@@ -43,6 +44,7 @@ mypy_path = [
     "src/pi05_agent_application",
     "src/pi05_agent_navigation",
     "src/pi05_agent_perception",
+    "src/pi05_agent_runtime",
     "src/pi05_agent_sim",
 ]
 packages = [
@@ -50,9 +52,10 @@ packages = [
     "pi05_agent_application",
     "pi05_agent_navigation",
     "pi05_agent_perception",
+    "pi05_agent_runtime",
     "pi05_agent_sim",
 ]
 
 [[tool.mypy.overrides]]
-module = ["mujoco", "mujoco.*", "imageio", "imageio.*", "PIL", "PIL.*", "ultralytics", "ultralytics.*"]
+module = ["mujoco", "mujoco.*", "imageio", "imageio.*", "PIL", "PIL.*", "ultralytics", "ultralytics.*", "torch", "torch.*"]
 ignore_missing_imports = true

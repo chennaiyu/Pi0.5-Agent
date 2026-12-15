@@ -19,13 +19,13 @@ uv pip install --python .venv/Scripts/python.exe mujoco numpy PyYAML imageio ima
 # 2. Run unit + MuJoCo closed-loop tests
 .venv/Scripts/python.exe -m pytest -v
 
-# 3. Run natural-language visual search in MuJoCo and save side-by-side video
-.venv/Scripts/python.exe scripts/run_mujoco_demo.py --goal "去厨房找红色杯子" --record output/red_cup.mp4
+# 3. Run RUA ReAct multi-step demo (default) and save side-by-side video
+.venv/Scripts/python.exe scripts/run_mujoco_demo.py --mode rua --goal "去厨房找红色杯子，然后去书房把绿苹果抓起来" --allow-manipulation --record output/rua_demo.mp4
 
-# 4. Or launch interactive 3D MuJoCo viewer
-.venv/Scripts/python.exe scripts/run_mujoco_demo.py --goal "find the green apple" --viewer
+# 4. Or launch interactive 3D MuJoCo viewer with persistent dynamic memory
+.venv/Scripts/python.exe scripts/run_mujoco_demo.py --interactive --viewer --allow-manipulation
 ```
 
-Optional LLM/VLM adapters: set `OPENAI_API_KEY` (and optionally `OPENAI_BASE_URL`) then pass `--use-llm` and/or `--use-vlm`. If unconfigured or unreachable, the agent deterministically falls back to the local rule-based parser and RGB-D detector.
+Optional LLM/VLM adapters: set `OPENAI_API_KEY` (and optionally `OPENAI_BASE_URL`) then pass `--use-llm` and/or `--use-vlm`. If unconfigured or unreachable, the agent deterministically falls back to the local rule-based parser/policy and RGB-D 3D detector.
 
-See `docs/` for requirements, architecture, interface contracts, decisions, and delivery plan.
+See [docs/README.md](docs/README.md) for the complete index of architecture, engineering standards, RUA/VLA research roadmap, literature review, and study notes.
