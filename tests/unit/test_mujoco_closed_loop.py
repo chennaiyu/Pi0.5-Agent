@@ -1,43 +1,20 @@
 import math
 
 from pi05_agent_application.search_object import SearchObjectUseCase
-from pi05_agent_core.domain import ReasonCode, SearchCandidate, TaskRequest
+from pi05_agent_core.domain import ReasonCode, TaskRequest
 from pi05_agent_navigation.waypoint_planner import WaypointSearchPlanner
 from pi05_agent_perception.color_vision import ColorBlobVisionDetector
 from pi05_agent_perception.goal_parser import RuleBasedGoalParser
 from pi05_agent_sim.mujoco_adapters import MuJoCoNavigationAdapter, MuJoCoVisionAdapter
 from pi05_agent_sim.mujoco_world import MuJoCoSimWorld
 
-
-class RecordingEvents:
-    def __init__(self) -> None:
-        self.items: list[object] = []
-
-    def append(self, event: object) -> None:
-        self.items.append(event)
-
-
-def _apartment_waypoints() -> tuple[list[SearchCandidate], dict[str, str]]:
-    # Put living_room FIRST so searching for red cup without hint must reject red_book distractor!
-    candidates = [
-        SearchCandidate("living_room_table", "map", 1.55, -1.85, -0.50),
-        SearchCandidate("kitchen_table", "map", 1.55, 1.85, 0.50),
-        SearchCandidate("study_desk", "map", -1.55, 1.85, 2.64),
-        SearchCandidate("bedroom_table", "map", -1.55, -1.85, -2.64),
-    ]
-    zones = {
-        "living_room_table": "living_room",
-        "kitchen_table": "kitchen",
-        "study_desk": "study",
-        "bedroom_table": "bedroom",
-    }
-    return candidates, zones
+from tests.fakes.providers import RecordingEvents, apartment_waypoints
 
 
 def test_mujoco_finds_red_cup_with_location_hint() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _apartment_waypoints()
+        candidates, zones = apartment_waypoints()
         navigator = MuJoCoNavigationAdapter(world)
         use_case = SearchObjectUseCase(
             parser=RuleBasedGoalParser(),
@@ -69,7 +46,7 @@ def test_mujoco_finds_red_cup_with_location_hint() -> None:
 def test_mujoco_rejects_red_book_distractor_and_finds_red_cup() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _apartment_waypoints()
+        candidates, zones = apartment_waypoints()
         navigator = MuJoCoNavigationAdapter(world)
         use_case = SearchObjectUseCase(
             parser=RuleBasedGoalParser(),
@@ -100,7 +77,7 @@ def test_mujoco_rejects_red_book_distractor_and_finds_red_cup() -> None:
 def test_mujoco_explores_rooms_to_find_green_apple_without_hint() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _apartment_waypoints()
+        candidates, zones = apartment_waypoints()
         navigator = MuJoCoNavigationAdapter(world)
         use_case = SearchObjectUseCase(
             parser=RuleBasedGoalParser(),
@@ -130,7 +107,7 @@ def test_mujoco_explores_rooms_to_find_green_apple_without_hint() -> None:
 def test_mujoco_returns_not_found_for_absent_object() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _apartment_waypoints()
+        candidates, zones = apartment_waypoints()
         navigator = MuJoCoNavigationAdapter(world)
         use_case = SearchObjectUseCase(
             parser=RuleBasedGoalParser(),

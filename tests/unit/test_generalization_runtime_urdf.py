@@ -11,7 +11,6 @@ from pi05_agent_core.domain import (
     ReasonCode,
     RelationType,
     SafetyPolicy,
-    SearchCandidate,
     TaskRequest,
 )
 from pi05_agent_navigation.waypoint_planner import WaypointSearchPlanner
@@ -20,12 +19,11 @@ from pi05_agent_perception.goal_parser import RuleBasedGoalParser
 from pi05_agent_runtime.client import RemoteRuntimeClient, RemoteVLASkillAdapter
 from pi05_agent_runtime.protocol import VLAActionRequest
 from pi05_agent_runtime.server import RuntimeInferenceServer, StubVLAPolicyBackend
-from pi05_agent_sim.mujoco_adapters import (
+from pi05_agent_sim.mujoco_adapters import MuJoCoNavigationAdapter, MuJoCoVisionAdapter
+from pi05_agent_sim.mujoco_skills import (
     MuJoCoManipulationAdapter,
-    MuJoCoNavigationAdapter,
     MuJoCoPickSkill,
     MuJoCoPlaceSkill,
-    MuJoCoVisionAdapter,
 )
 from pi05_agent_sim.mujoco_world import MuJoCoSimWorld
 from pi05_agent_sim.urdf_loader import (
@@ -34,35 +32,13 @@ from pi05_agent_sim.urdf_loader import (
     sample_arm_urdf_path,
 )
 
-
-class RecordingEvents:
-    def __init__(self) -> None:
-        self.items: list[object] = []
-
-    def append(self, event: object) -> None:
-        self.items.append(event)
-
-
-def _waypoints() -> tuple[list[SearchCandidate], dict[str, str]]:
-    candidates = [
-        SearchCandidate("living_room_table", "map", 1.55, -1.85, -0.50),
-        SearchCandidate("kitchen_table", "map", 1.55, 1.85, 0.50),
-        SearchCandidate("study_desk", "map", -1.55, 1.85, 2.64),
-        SearchCandidate("bedroom_table", "map", -1.55, -1.85, -2.64),
-    ]
-    zones = {
-        "living_room_table": "living_room",
-        "kitchen_table": "kitchen",
-        "study_desk": "study",
-        "bedroom_table": "bedroom",
-    }
-    return candidates, zones
+from tests.fakes.providers import RecordingEvents, apartment_waypoints
 
 
 def test_cross_room_pick_and_place_updates_scene_graph_and_physics() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _waypoints()
+        candidates, zones = apartment_waypoints()
         scene_graph = DynamicSceneGraph()
         safety = SafetyPolicy(allow_navigation=True, allow_manipulation=True)
         navigator = MuJoCoNavigationAdapter(world)

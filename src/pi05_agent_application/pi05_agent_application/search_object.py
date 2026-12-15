@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime
 
 from pi05_agent_core.domain import (
     ReasonCode,
     TargetObservation,
     TargetSpec,
-    TaskEvent,
-    TaskFeedback,
     TaskRequest,
     TaskResult,
     TaskState,
@@ -22,6 +20,8 @@ from pi05_agent_core.ports import (
     VisionPort,
     WorldMemoryPort,
 )
+
+from ._telemetry import TaskTelemetryEmitter
 
 
 class TaskCancelled(Exception):
@@ -49,12 +49,11 @@ class SearchObjectUseCase:
         if not 0.0 <= min_confidence <= 1.0:
             raise ValueError("min_confidence must be between 0 and 1")
         self._parser, self._planner = parser, planner
-        self._navigator, self._vision, self._events = navigator, vision, events
-        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._navigator, self._vision = navigator, vision
+        self._telemetry = TaskTelemetryEmitter(events, feedback, clock)
         self._min_confidence = min_confidence
         self._max_navigation_attempts = max_navigation_attempts
         self._memory = memory
-        self._feedback = feedback
         self._memory_ttl_s = memory_ttl_s
 
     def execute(
@@ -63,9 +62,9 @@ class SearchObjectUseCase:
         cancelled = is_cancelled or (lambda: False)
         attempts = 0
         try:
-            self._emit(request, TaskState.RECEIVED, progress=0.05)
+            self._telemetry.emit(request, TaskState.RECEIVED, progress=0.05)
             if not request.natural_language_goal.strip():
-                return self._fail(request, ReasonCode.INVALID_GOAL, "goal is empty")
+                return self._telemetry.fail(request, ReasonCode.INVALID_GOAL, "goal is empty")
 
             target = self._parser.parse(request.natural_language_goal)
             recalled_zone: str | None = None
@@ -80,23 +79,29 @@ class SearchObjectUseCase:
                     )
 
             detail_suffix = f" (memory_hint={recalled_zone})" if recalled_zone else ""
-            self._emit(request, TaskState.PARSED, f"{target.label}{detail_suffix}", progress=0.12)
+            self._telemetry.emit(
+                request, TaskState.PARSED, f"{target.label}{detail_suffix}", progress=0.12
+            )
 
             candidates = tuple(self._planner.plan(target))
             if not candidates:
-                return self._fail(request, ReasonCode.NO_CANDIDATES, "no search candidates")
-            self._emit(request, TaskState.SEARCH_PLANNED, str(len(candidates)), progress=0.20)
+                return self._telemetry.fail(
+                    request, ReasonCode.NO_CANDIDATES, "no search candidates"
+                )
+            self._telemetry.emit(
+                request, TaskState.SEARCH_PLANNED, str(len(candidates)), progress=0.20
+            )
 
             observations: list[TargetObservation] = []
             total = len(candidates)
             for idx, candidate in enumerate(candidates):
                 if cancelled():
                     raise TaskCancelled()
-                if self._clock() >= request.deadline:
-                    return self._fail(request, ReasonCode.TIMEOUT, "deadline exceeded")
+                if self._telemetry.now >= request.deadline:
+                    return self._telemetry.fail(request, ReasonCode.TIMEOUT, "deadline exceeded")
 
                 base_progress = 0.20 + 0.70 * (idx / total)
-                self._emit(
+                self._telemetry.emit(
                     request,
                     TaskState.NAVIGATING,
                     candidate.candidate_id,
@@ -111,7 +116,7 @@ class SearchObjectUseCase:
                         navigated = True
                         break
                 if not navigated:
-                    self._emit(
+                    self._telemetry.emit(
                         request,
                         TaskState.RECOVERING,
                         ReasonCode.NAVIGATION_FAILED.value,
@@ -121,7 +126,7 @@ class SearchObjectUseCase:
                     )
                     continue
 
-                self._emit(
+                self._telemetry.emit(
                     request,
                     TaskState.OBSERVING,
                     candidate.candidate_id,
@@ -137,7 +142,7 @@ class SearchObjectUseCase:
                 if verified:
                     if self._memory is not None:
                         self._memory.remember(candidate.candidate_id, verified[0])
-                    self._emit(
+                    self._telemetry.emit(
                         request,
                         TaskState.VERIFIED,
                         verified[0].observation_id,
@@ -145,7 +150,7 @@ class SearchObjectUseCase:
                         location=candidate.candidate_id,
                         attempts=attempts,
                     )
-                    self._emit(
+                    self._telemetry.emit(
                         request,
                         TaskState.COMPLETE,
                         ReasonCode.SUCCESS.value,
@@ -160,44 +165,10 @@ class SearchObjectUseCase:
                     )
                     return TaskResult(True, ReasonCode.SUCCESS, verified, detail)
 
-            return self._fail(
+            return self._telemetry.fail(
                 request, ReasonCode.TARGET_NOT_FOUND, "search exhausted", observations
             )
         except TaskCancelled:
-            return self._fail(request, ReasonCode.CANCELLED, "task cancelled")
+            return self._telemetry.fail(request, ReasonCode.CANCELLED, "task cancelled")
         except (ValueError, RuntimeError) as exc:
-            return self._fail(request, ReasonCode.INTERNAL_ERROR, str(exc))
-
-    def _emit(
-        self,
-        request: TaskRequest,
-        state: TaskState,
-        detail: str = "",
-        *,
-        progress: float = 0.0,
-        location: str = "",
-        attempts: int = 0,
-    ) -> None:
-        self._events.append(TaskEvent(request.task_id, state, self._clock(), detail))
-        if self._feedback is not None:
-            self._feedback.publish(
-                TaskFeedback(
-                    task_id=request.task_id,
-                    state=state,
-                    progress=round(progress, 3),
-                    current_location=location,
-                    attempts=attempts,
-                    detail=detail,
-                )
-            )
-
-    def _fail(
-        self,
-        request: TaskRequest,
-        reason: ReasonCode,
-        detail: str,
-        observations: list[TargetObservation] | None = None,
-    ) -> TaskResult:
-        state = TaskState.CANCELLED if reason is ReasonCode.CANCELLED else TaskState.FAILED
-        self._emit(request, state, detail, progress=1.0)
-        return TaskResult(False, reason, tuple(observations or ()), detail)
+            return self._telemetry.fail(request, ReasonCode.INTERNAL_ERROR, str(exc))

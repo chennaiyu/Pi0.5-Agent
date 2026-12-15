@@ -10,7 +10,6 @@ from pi05_agent_application.world_memory import InMemoryWorldModel
 from pi05_agent_core.domain import (
     ReasonCode,
     SafetyPolicy,
-    SearchCandidate,
     TargetObservation,
     TaskRequest,
     ToolCall,
@@ -18,42 +17,17 @@ from pi05_agent_core.domain import (
 from pi05_agent_navigation.waypoint_planner import WaypointSearchPlanner
 from pi05_agent_perception.color_vision import ColorBlobVisionDetector
 from pi05_agent_perception.goal_parser import RuleBasedGoalParser
-from pi05_agent_sim.mujoco_adapters import (
-    MuJoCoManipulationAdapter,
-    MuJoCoNavigationAdapter,
-    MuJoCoVisionAdapter,
-)
+from pi05_agent_sim.mujoco_adapters import MuJoCoNavigationAdapter, MuJoCoVisionAdapter
+from pi05_agent_sim.mujoco_skills import MuJoCoManipulationAdapter
 from pi05_agent_sim.mujoco_world import MuJoCoSimWorld
 
-
-class RecordingEvents:
-    def __init__(self) -> None:
-        self.items: list[object] = []
-
-    def append(self, event: object) -> None:
-        self.items.append(event)
-
-
-def _waypoints() -> tuple[list[SearchCandidate], dict[str, str]]:
-    candidates = [
-        SearchCandidate("living_room_table", "map", 1.55, -1.85, -0.50),
-        SearchCandidate("kitchen_table", "map", 1.55, 1.85, 0.50),
-        SearchCandidate("study_desk", "map", -1.55, 1.85, 2.64),
-        SearchCandidate("bedroom_table", "map", -1.55, -1.85, -2.64),
-    ]
-    zones = {
-        "living_room_table": "living_room",
-        "kitchen_table": "kitchen",
-        "study_desk": "study",
-        "bedroom_table": "bedroom",
-    }
-    return candidates, zones
+from tests.fakes.providers import RecordingEvents, apartment_waypoints
 
 
 def test_openai_tool_schema_and_safety_gating() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _waypoints()
+        candidates, zones = apartment_waypoints()
         registry = RobotToolRegistry(
             planner=WaypointSearchPlanner(candidates, candidate_zones=zones),
             navigator=MuJoCoNavigationAdapter(world),
@@ -112,7 +86,7 @@ def test_openai_rua_policy_parses_tool_calls_and_terminal_json() -> None:
 def test_rua_handles_stale_memory_invalidation_and_recovery_in_mujoco() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _waypoints()
+        candidates, zones = apartment_waypoints()
         memory = InMemoryWorldModel()
         # Inject stale/incorrect memory claiming the red cup is in bedroom_table
         memory.remember(
@@ -176,7 +150,7 @@ def test_rua_handles_stale_memory_invalidation_and_recovery_in_mujoco() -> None:
 def test_rua_executes_multi_step_compound_goal_in_mujoco() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _waypoints()
+        candidates, zones = apartment_waypoints()
         memory = InMemoryWorldModel()
         navigator = MuJoCoNavigationAdapter(world)
         registry = RobotToolRegistry(

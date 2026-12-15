@@ -4,12 +4,13 @@ import json
 import os
 import re
 import urllib.error
-import urllib.request
 from collections.abc import Mapping
 from typing import Any
 
 from pi05_agent_core.domain import TargetSpec, TaskType
 from pi05_agent_core.ports import GoalParser
+
+from ._openai_http import post_chat_completion_json
 
 DEFAULT_OBJECT_SYNONYMS: Mapping[str, tuple[str, ...]] = {
     "cup": ("cup", "mug", "杯子", "水杯", "马克杯", "茶杯"),
@@ -158,33 +159,16 @@ class OpenAICompatibleGoalParser:
             'location_hint (null or one of kitchen, living_room, study, bedroom). '
             "Return JSON only."
         )
-        body = json.dumps(
-            {
-                "model": self._model,
-                "temperature": 0.0,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": goal},
-                ],
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}/chat/completions",
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
-            method="POST",
+        return post_chat_completion_json(
+            base_url=self._base_url,
+            api_key=self._api_key,
+            model=self._model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": goal},
+            ],
+            timeout_s=self._timeout_s,
         )
-        with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
-            response_data = json.loads(resp.read().decode("utf-8"))
-        content = response_data["choices"][0]["message"]["content"]
-        parsed = json.loads(content)
-        if not isinstance(parsed, dict):
-            raise TypeError("LLM response is not a JSON object")
-        return parsed
 
 
 class RuleBasedIntentClassifier:

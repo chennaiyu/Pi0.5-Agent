@@ -5,7 +5,6 @@ import io
 import json
 import os
 import urllib.error
-import urllib.request
 from typing import Any
 from uuid import uuid4
 
@@ -13,6 +12,7 @@ import numpy as np
 import numpy.typing as npt
 from pi05_agent_core.domain import TargetObservation, TargetSpec
 
+from ._openai_http import post_chat_completion_json
 from .color_vision import (
     BoundingBox,
     CameraFrame,
@@ -120,39 +120,24 @@ class OpenAICompatibleVLMDetector:
             '"bbox_norm": [x1, y1, x2, y2]}]} where bbox_norm coordinates are in [0.0, 1.0]. '
             'If not visible, return {"detections": []}.'
         )
-        payload = json.dumps(
-            {
-                "model": self._model,
-                "temperature": 0.0,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-                            },
-                        ],
-                    }
-                ],
-            }
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}/chat/completions",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self._api_key}",
-            },
-            method="POST",
+        parsed = post_chat_completion_json(
+            base_url=self._base_url,
+            api_key=self._api_key,
+            model=self._model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+            timeout_s=self._timeout_s,
         )
-        with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
-            data: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
-        parsed = json.loads(data["choices"][0]["message"]["content"])
-        if not isinstance(parsed, dict):
-            raise TypeError("VLM response is not a JSON object")
         raw_list = parsed.get("detections", [])
         if not isinstance(raw_list, list):
             raise TypeError("VLM detections field is not a list")

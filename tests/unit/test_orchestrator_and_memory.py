@@ -11,54 +11,19 @@ from pi05_agent_application.world_memory import InMemoryWorldModel
 from pi05_agent_core.domain import (
     ReasonCode,
     SafetyPolicy,
-    SearchCandidate,
     TargetObservation,
     TargetSpec,
-    TaskFeedback,
     TaskRequest,
     TaskType,
 )
 from pi05_agent_navigation.waypoint_planner import WaypointSearchPlanner
 from pi05_agent_perception.color_vision import ColorBlobVisionDetector
 from pi05_agent_perception.goal_parser import RuleBasedGoalParser, RuleBasedIntentClassifier
-from pi05_agent_sim.mujoco_adapters import (
-    MuJoCoManipulationAdapter,
-    MuJoCoNavigationAdapter,
-    MuJoCoVisionAdapter,
-)
+from pi05_agent_sim.mujoco_adapters import MuJoCoNavigationAdapter, MuJoCoVisionAdapter
+from pi05_agent_sim.mujoco_skills import MuJoCoManipulationAdapter
 from pi05_agent_sim.mujoco_world import MuJoCoSimWorld
 
-
-class RecordingEvents:
-    def __init__(self) -> None:
-        self.items: list[object] = []
-
-    def append(self, event: object) -> None:
-        self.items.append(event)
-
-
-class RecordingFeedback:
-    def __init__(self) -> None:
-        self.items: list[TaskFeedback] = []
-
-    def publish(self, feedback: TaskFeedback) -> None:
-        self.items.append(feedback)
-
-
-def _waypoints() -> tuple[list[SearchCandidate], dict[str, str]]:
-    candidates = [
-        SearchCandidate("living_room_table", "map", 1.55, -1.85, -0.50),
-        SearchCandidate("kitchen_table", "map", 1.55, 1.85, 0.50),
-        SearchCandidate("study_desk", "map", -1.55, 1.85, 2.64),
-        SearchCandidate("bedroom_table", "map", -1.55, -1.85, -2.64),
-    ]
-    zones = {
-        "living_room_table": "living_room",
-        "kitchen_table": "kitchen",
-        "study_desk": "study",
-        "bedroom_table": "bedroom",
-    }
-    return candidates, zones
+from tests.fakes.providers import RecordingEvents, RecordingFeedback, apartment_waypoints
 
 
 def test_intent_classifier_routes_all_four_task_types() -> None:
@@ -95,7 +60,7 @@ def test_world_memory_recalls_fresh_entries_and_expires_stale() -> None:
 def test_mujoco_orchestrator_inspect_memory_navigate_and_pick_safety() -> None:
     world = MuJoCoSimWorld(image_width=160, image_height=120)
     try:
-        candidates, zones = _waypoints()
+        candidates, zones = apartment_waypoints()
         parser = RuleBasedGoalParser()
         classifier = RuleBasedIntentClassifier(parser)
         planner = WaypointSearchPlanner(candidates, candidate_zones=zones)
