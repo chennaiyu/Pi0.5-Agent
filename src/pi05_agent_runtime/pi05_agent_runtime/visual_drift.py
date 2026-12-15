@@ -118,3 +118,67 @@ class VisualDriftEstimator:
             return self.compute_drift(rgb)
         except (ImportError, ValueError, OSError):
             return None
+
+
+class DINOv2VisualEncoder:
+    """Optional GPU frozen DINOv2 visual encoder for high-precision representation drift (~2ms on 4090).
+
+    Lazily loads ``facebook/dinov2-small`` via ``transformers`` on the target device; falls back
+    gracefully to ``SpatialPatchVisualEncoder`` if ``torch``/``transformers`` is unavailable.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "facebook/dinov2-small",
+        device: str = "cuda",
+        fallback: VisualFeatureEncoder | None = None,
+    ) -> None:
+        self._model_id = model_id
+        self._device = device
+        self._fallback: VisualFeatureEncoder = fallback or SpatialPatchVisualEncoder()
+        self._processor: object | None = None
+        self._model: object | None = None
+        self._unavailable = False
+
+    def _ensure_loaded(self) -> bool:
+        if self._model is not None:
+            return True
+        if self._unavailable:
+            return False
+        try:
+            import torch
+            from transformers import AutoImageProcessor, AutoModel
+
+            dev = self._device if (self._device == "cpu" or torch.cuda.is_available()) else "cpu"
+            self._device = dev
+            self._processor = AutoImageProcessor.from_pretrained(self._model_id)
+            model = AutoModel.from_pretrained(self._model_id)
+            model.eval()
+            model.to(dev)
+            self._model = model
+        except (ImportError, OSError, RuntimeError, ValueError):
+            self._unavailable = True
+            return False
+        return True
+
+    def encode(self, rgb: npt.NDArray[np.uint8]) -> npt.NDArray[np.float64]:
+        if not self._ensure_loaded():
+            return self._fallback.encode(rgb)
+        import torch
+        from PIL import Image
+
+        processor: object = self._processor
+        model: object = self._model
+        if processor is None or model is None:
+            return self._fallback.encode(rgb)
+
+        pil_img = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
+        inputs = processor(images=pil_img, return_tensors="pt")  # type: ignore[operator]
+        inputs = {k: v.to(self._device) for k, v in inputs.items()}
+        with torch.inference_mode():
+            outputs = model(**inputs)  # type: ignore[operator]
+            cls_tok = outputs.last_hidden_state[:, 0, :].squeeze(0).detach().float().cpu().numpy()
+        vec = np.asarray(cls_tok, dtype=np.float64)
+        norm = float(np.linalg.norm(vec))
+        return vec / norm if norm > 1e-9 else vec

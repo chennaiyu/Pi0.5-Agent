@@ -19,6 +19,7 @@
 - [02_test_plan.md](./engineering/02_test_plan.md) — 单元、仿真与实机测试计划
 - [03_initial_code_map.md](./engineering/03_initial_code_map.md) — 初始代码地图
 - [04_refactor_status.md](./engineering/04_refactor_status.md) — ROS 2 多包拆分与重构状态
+- [06_autodl_deployment_guide.md](./engineering/06_autodl_deployment_guide.md) — **AutoDL RTX 4090 一键配环境与 LIBERO 实测部署手册**
 
 ## 3. 科研路线与文献综述（`research/`）
 

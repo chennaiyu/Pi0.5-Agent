@@ -91,6 +91,7 @@ class DualSystemClosedLoopController:
         apply_action: Callable[[tuple[float, ...]], None],
         measure_signal: Callable[[int, tuple[float, ...], VLAActionResponse], NonconformitySignal],
         on_recovery: Callable[[ArbitrationDecision, int], RecoveryOutcome] | None = None,
+        is_done: Callable[[], bool] | None = None,
         context_embedding: tuple[float, ...] = (),
     ) -> ClosedLoopEpisodeResult:
         """Run one sub-goal end-to-end with live conformal arbitration, recovery, and distillation."""
@@ -108,6 +109,7 @@ class DualSystemClosedLoopController:
         for attempt in range(self._max_recoveries + 1):
             self._arbitrator.reset_episode()
             trigger_decision: list[ArbitrationDecision] = []
+            goal_reached = [False]
             step_offset = executed_total
 
             def _should_continue(
@@ -117,7 +119,11 @@ class DualSystemClosedLoopController:
                 *,
                 _offset: int = step_offset,
                 _triggers: list[ArbitrationDecision] = trigger_decision,
+                _goal_reached: list[bool] = goal_reached,
             ) -> bool:
+                if is_done is not None and is_done():
+                    _goal_reached[0] = True
+                    return False
                 global_step = _offset + local_step
                 sig = measure_signal(global_step, safe_act, resp)
                 dec = self._arbitrator.step(sig)
@@ -144,7 +150,7 @@ class DualSystemClosedLoopController:
             remaining_steps = max(0, total_steps - executed_total)
             total_stall_ms += report.total_stall_ms
 
-            if not report.interrupted:
+            if goal_reached[0] or not report.interrupted:
                 # Completed cleanly: reinforce residual trust if residual head contributed
                 if report.max_residual_beta > 0.0:
                     self._client.report_residual_feedback(

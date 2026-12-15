@@ -29,8 +29,12 @@ from pi05_agent_runtime.protocol import (
     VLAActionResponse,
 )
 from pi05_agent_runtime.residual_adapter import RecoveryDemo, ResidualActionAdapter
-from pi05_agent_runtime.server import RuntimeInferenceServer, StubVLAPolicyBackend
-from pi05_agent_runtime.visual_drift import VisualDriftEstimator
+from pi05_agent_runtime.server import (
+    LeRobotVLAPolicyBackend,
+    RuntimeInferenceServer,
+    StubVLAPolicyBackend,
+)
+from pi05_agent_runtime.visual_drift import DINOv2VisualEncoder, VisualDriftEstimator
 from PIL import Image
 
 
@@ -413,3 +417,76 @@ def test_async_chunk_executor_overlaps_rpc_and_reduces_stall() -> None:
     assert report.total_stall_ms < sync_lower_bound_ms * 0.65
     for act in report.actions:
         assert math.sqrt(act[0] ** 2 + act[1] ** 2 + act[2] ** 2) <= 0.08 + 1e-5
+
+
+def test_lerobot_backend_dynamic_keys_and_multi_sample_variance() -> None:
+    class _Feat:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+
+    class _Cfg:
+        def __init__(self) -> None:
+            self.n_action_steps = 6
+            self.input_features = {
+                "observation.images.front": _Feat((3, 64, 64)),
+                "observation.images.wrist": _Feat((3, 64, 64)),
+                "observation.state": _Feat((8,)),
+            }
+
+    class _FakeSmolVLAPolicy:
+        config = _Cfg()
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen_keys: list[set[str]] = []
+
+        def predict_action_chunk(self, batch: dict[str, object]) -> np.ndarray:
+            self.calls += 1
+            self.seen_keys.append(set(batch.keys()))
+            state = batch["observation.state"]
+            assert isinstance(state, np.ndarray) and state.shape == (1, 8)
+            assert batch["task"] == ["pick up the black bowl"]
+            # Simulate stochastic flow-matching dispersion across samples
+            base = np.full((1, 6, 7), 0.02 * self.calls, dtype=np.float32)
+            base[:, :, 6] = 1.0
+            return base
+
+    fake_policy = _FakeSmolVLAPolicy()
+    backend = LeRobotVLAPolicyBackend(
+        model_id="lerobot/smolvla_base",
+        device="cpu",
+        action_horizon=6,
+        action_dim=7,
+        image_size=64,
+        policy_override=fake_policy,
+    )
+    img = np.full((32, 32, 3), 100, dtype=np.uint8)
+    resp = backend.predict(
+        VLAActionRequest(
+            instruction="pick up the black bowl",
+            image_b64=_encode_rgb_b64(img),
+            proprioception=(0.1, 0.2, 0.7),
+            num_samples=4,
+            seed=99,
+        )
+    )
+    assert resp.ok is True
+    assert fake_policy.calls == 4
+    assert {
+        "observation.images.front",
+        "observation.images.wrist",
+        "observation.state",
+        "task",
+    }.issubset(fake_policy.seen_keys[0])
+    assert len(resp.action_chunk) == 6
+    assert len(resp.action_chunk[0]) == 7
+    assert resp.action_variance > 0.0001
+    assert resp.metadata["num_samples"] == 4
+
+
+def test_dinov2_encoder_falls_back_gracefully_without_gpu_deps() -> None:
+    enc = DINOv2VisualEncoder(model_id="nonexistent/local-dummy-dinov2", device="cpu")
+    img = np.full((32, 32, 3), 90, dtype=np.uint8)
+    vec = enc.encode(img)
+    assert vec.ndim == 1 and vec.size > 0
+    assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-6

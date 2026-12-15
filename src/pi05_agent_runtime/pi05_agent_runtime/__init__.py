@@ -22,6 +22,7 @@ from .server import (
     VLAPolicyBackend,
 )
 from .visual_drift import (
+    DINOv2VisualEncoder,
     SpatialPatchVisualEncoder,
     VisualDriftEstimator,
     VisualFeatureEncoder,
@@ -31,6 +32,7 @@ __all__ = [
     "AsyncChunkExecutor",
     "AsyncExecutionReport",
     "ClosedLoopEpisodeResult",
+    "DINOv2VisualEncoder",
     "DualSystemClosedLoopController",
     "LeRobotVLAPolicyBackend",
     "ModelMetadata",

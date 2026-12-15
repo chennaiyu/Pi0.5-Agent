@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import io
 import json
 import random
 import threading
@@ -7,6 +9,8 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
+
+import numpy as np
 
 from .protocol import (
     ModelMetadata,
@@ -119,42 +123,323 @@ class StubVLAPolicyBackend:
 
 
 class LeRobotVLAPolicyBackend:
-    """Optional GPU backend adapter for Hugging Face LeRobot policies (SmolVLA / ACT / pi0.5)."""
+    """GPU inference backend for Hugging Face LeRobot policies (SmolVLA / pi0 / pi0.5 / ACT).
 
-    def __init__(self, *, model_id: str = "lerobot/smolvla_base", device: str = "cuda") -> None:
+    Supports both LeRobot v0.3+ (``lerobot.policies.*``) and legacy (``lerobot.common.policies.*``)
+    module layouts, dynamically aligns image/state input keys from ``policy.config.input_features``,
+    and estimates multi-sample ``action_variance`` across ``request.num_samples`` rollouts.
+    """
+
+    def __init__(
+        self,
+        *,
+        model_id: str = "lerobot/smolvla_base",
+        device: str = "cuda",
+        policy_type: str = "auto",
+        dtype: str = "bfloat16",
+        action_horizon: int = 16,
+        action_dim: int = 7,
+        image_size: int = 256,
+        eager_load: bool = False,
+        policy_override: Any = None,
+    ) -> None:
         self._model_id = model_id
         self._device = device
+        self._policy_type = policy_type.lower()
+        self._dtype = dtype.lower()
+        self._image_size = image_size
         self._meta = ModelMetadata(
             backend="lerobot",
             model_name=model_id,
             device=device,
-            action_horizon=16,
-            action_dim=7,
+            action_horizon=action_horizon,
+            action_dim=action_dim,
         )
-        self._policy: Any = None
+        self._policy: Any = policy_override
+        self._load_error: str = ""
+        if eager_load and self._policy is None:
+            self.load()
 
     @property
     def metadata(self) -> ModelMetadata:
         return self._meta
 
+    @property
+    def is_loaded(self) -> bool:
+        return self._policy is not None
+
+    def load(self) -> bool:
+        """Load pretrained LeRobot policy onto target device; returns True on success."""
+        if self._policy is not None:
+            return True
+        try:
+            import torch
+
+            policy_cls = self._resolve_policy_class()
+            dev = self._device if (self._device == "cpu" or torch.cuda.is_available()) else "cpu"
+            policy = policy_cls.from_pretrained(self._model_id)
+            policy.eval()
+            policy.to(dev)
+            if dev.startswith("cuda") and self._dtype in {"bfloat16", "bf16", "float16", "fp16"}:
+                target_dt = torch.bfloat16 if self._dtype in {"bfloat16", "bf16"} else torch.float16
+                policy.to(dtype=target_dt)
+            self._policy = policy
+            self._device = dev
+            self._sync_metadata_from_policy(policy, dev)
+            self._load_error = ""
+        except (ImportError, ModuleNotFoundError) as exc:
+            self._load_error = (
+                f"torch/lerobot not installed ({exc}); install on GPU host or run --backend stub"
+            )
+            return False
+        except (OSError, RuntimeError, ValueError, AttributeError) as exc:
+            self._load_error = f"failed to load LeRobot checkpoint '{self._model_id}': {exc}"
+            return False
+        return True
+
     def predict(self, request: VLAActionRequest) -> VLAActionResponse:
         t0 = time.perf_counter()
-        try:
-            import torch  # noqa: F401
-        except ImportError:
+        if not request.instruction.strip():
             return VLAActionResponse(
                 ok=False,
-                error="torch/lerobot not installed on this server; run with --backend stub or install GPU runtime",
+                error="empty instruction",
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 metadata=self._meta.to_dict(),
             )
-        # Placeholder hook ready for LeRobot policy.select_action(batch) on 3060 / Colab GPU
+
+        if self._policy is None and not self.load():
+            return VLAActionResponse(
+                ok=False,
+                error=self._load_error or f"failed to initialize {self._model_id}",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                metadata=self._meta.to_dict(),
+            )
+
+        try:
+            chunks = self._sample_policy_chunks(request)
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            return VLAActionResponse(
+                ok=False,
+                error=f"LeRobot inference failed: {exc}",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                metadata=self._meta.to_dict(),
+            )
+
+        mean_arr = np.mean(chunks, axis=0)
+        if chunks.shape[0] > 1:
+            motion_dims = min(6, chunks.shape[2])
+            diffs = chunks[:, :, :motion_dims] - mean_arr[None, :, :motion_dims]
+            action_var = round(float(np.mean(diffs * diffs)), 6)
+        else:
+            action_var = 0.0
+
+        mean_chunk = tuple(tuple(round(float(v), 4) for v in row) for row in mean_arr)
+        conf = round(max(0.1, min(0.99, 0.96 - 1.5 * action_var)), 3)
         return VLAActionResponse(
-            ok=False,
-            error=f"LeRobot policy weight loader not initialized for {self._model_id}; load checkpoint before inference",
+            ok=True,
+            action_chunk=mean_chunk,
+            confidence=conf,
+            action_variance=action_var,
+            visual_drift=0.0,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
-            metadata=self._meta.to_dict(),
+            metadata={
+                **self._meta.to_dict(),
+                "num_samples": int(chunks.shape[0]),
+                "policy_type": self._policy_type,
+            },
         )
+
+    def _resolve_policy_class(self) -> Any:
+        import importlib
+
+        kind = self._policy_type
+        if kind == "auto":
+            low = self._model_id.lower()
+            if "smolvla" in low:
+                kind = "smolvla"
+            elif "pi0" in low:
+                kind = "pi0"
+            elif "act" in low:
+                kind = "act"
+            else:
+                kind = "smolvla"
+            self._policy_type = kind
+
+        candidates: dict[str, tuple[tuple[str, str], ...]] = {
+            "smolvla": (
+                ("lerobot.policies.smolvla.modeling_smolvla", "SmolVLAPolicy"),
+                ("lerobot.common.policies.smolvla.modeling_smolvla", "SmolVLAPolicy"),
+            ),
+            "pi0": (
+                ("lerobot.policies.pi0.modeling_pi0", "PI0Policy"),
+                ("lerobot.common.policies.pi0.modeling_pi0", "PI0Policy"),
+            ),
+            "act": (
+                ("lerobot.policies.act.modeling_act", "ACTPolicy"),
+                ("lerobot.common.policies.act.modeling_act", "ACTPolicy"),
+            ),
+        }
+        for mod_name, cls_name in candidates.get(kind, ()):
+            try:
+                mod = importlib.import_module(mod_name)
+                return getattr(mod, cls_name)
+            except (ImportError, AttributeError):
+                continue
+
+        # Generic factory fallback across LeRobot versions
+        for factory_mod in ("lerobot.policies.factory", "lerobot.common.policies.factory"):
+            try:
+                mod = importlib.import_module(factory_mod)
+                return mod.get_policy_class(kind)
+            except (ImportError, AttributeError, ValueError):
+                continue
+        raise ImportError(f"Could not resolve LeRobot policy class for policy_type='{kind}'")
+
+    def _sync_metadata_from_policy(self, policy: Any, device: str) -> None:
+        cfg = getattr(policy, "config", None)
+        horizon = int(
+            getattr(cfg, "n_action_steps", None)
+            or getattr(cfg, "chunk_size", None)
+            or self._meta.action_horizon
+        )
+        act_dim = self._meta.action_dim
+        out_feats = getattr(cfg, "output_features", None)
+        if isinstance(out_feats, dict) and "action" in out_feats:
+            shape = getattr(out_feats["action"], "shape", None)
+            if shape and len(shape) > 0:
+                act_dim = int(shape[-1])
+        self._meta = ModelMetadata(
+            backend="lerobot",
+            model_name=self._model_id,
+            device=device,
+            action_horizon=horizon,
+            action_dim=act_dim,
+        )
+
+    def _sample_policy_chunks(self, request: VLAActionRequest) -> np.ndarray:
+        rgb = self._decode_rgb(request.image_b64)
+        m = max(1, request.num_samples)
+
+        try:
+            import torch
+        except ImportError:
+            torch = None
+
+        samples: list[np.ndarray] = []
+        rng = np.random.default_rng(request.seed if request.seed is not None else 42)
+        for sample_idx in range(m):
+            batch = self._build_batch(
+                request=request,
+                rgb=rgb,
+                torch_mod=torch,
+                jitter_std=0.002 if sample_idx > 0 else 0.0,
+                rng=rng,
+            )
+            raw_out = self._forward_once(batch, torch)
+            arr = self._normalize_action_chunk(raw_out)
+            samples.append(arr)
+        return np.stack(samples, axis=0)
+
+    def _forward_once(self, batch: dict[str, Any], torch_mod: Any) -> Any:
+        def _call() -> Any:
+            if hasattr(self._policy, "predict_action_chunk"):
+                return self._policy.predict_action_chunk(batch)
+            return self._policy.select_action(batch)
+
+        if torch_mod is not None:
+            with torch_mod.inference_mode():
+                return _call()
+        return _call()
+
+    def _build_batch(
+        self,
+        *,
+        request: VLAActionRequest,
+        rgb: np.ndarray,
+        torch_mod: Any,
+        jitter_std: float,
+        rng: np.random.Generator,
+    ) -> dict[str, Any]:
+        cfg = getattr(self._policy, "config", None)
+        in_feats = getattr(cfg, "input_features", None)
+
+        img_keys: list[str] = []
+        state_dim = max(len(request.proprioception), self._meta.action_dim)
+        if isinstance(in_feats, dict):
+            for key, feat in in_feats.items():
+                key_s = str(key)
+                if "image" in key_s:
+                    img_keys.append(key_s)
+                elif key_s == "observation.state":
+                    shape = getattr(feat, "shape", None)
+                    if shape and len(shape) > 0:
+                        state_dim = int(shape[-1])
+        if not img_keys:
+            img_keys = ["observation.images.top"]
+
+        img_float = rgb.astype(np.float32) / 255.0
+        if jitter_std > 0.0:
+            img_float = np.clip(
+                img_float + rng.normal(0.0, jitter_std, size=img_float.shape).astype(np.float32),
+                0.0,
+                1.0,
+            )
+        img_chw = np.transpose(img_float, (2, 0, 1))[None, ...]  # (1, 3, H, W)
+
+        state_vec = np.zeros((1, state_dim), dtype=np.float32)
+        for idx, val in enumerate(request.proprioception[:state_dim]):
+            state_vec[0, idx] = float(val)
+        if jitter_std > 0.0:
+            state_vec += rng.normal(0.0, jitter_std, size=state_vec.shape).astype(np.float32)
+
+        batch: dict[str, Any] = {"task": [request.instruction]}
+        if torch_mod is not None:
+            dev = self._device
+            for key in img_keys:
+                batch[key] = torch_mod.from_numpy(img_chw).to(device=dev)
+            batch["observation.state"] = torch_mod.from_numpy(state_vec).to(device=dev)
+        else:
+            for key in img_keys:
+                batch[key] = img_chw
+            batch["observation.state"] = state_vec
+        return batch
+
+    def _decode_rgb(self, image_b64: str) -> np.ndarray:
+        if image_b64:
+            try:
+                from PIL import Image
+
+                raw = base64.b64decode(image_b64)
+                with Image.open(io.BytesIO(raw)) as img:
+                    resized = img.convert("RGB").resize((self._image_size, self._image_size))
+                    return np.asarray(resized, dtype=np.uint8)
+            except (ImportError, ValueError, OSError):
+                pass
+        return np.zeros((self._image_size, self._image_size, 3), dtype=np.uint8)
+
+    def _normalize_action_chunk(self, raw_out: Any) -> np.ndarray:
+        if hasattr(raw_out, "detach"):
+            arr = np.asarray(raw_out.detach().float().cpu().numpy(), dtype=np.float64)
+        else:
+            arr = np.asarray(raw_out, dtype=np.float64)
+
+        if arr.ndim == 3:
+            arr = arr[0]  # (batch=1, horizon, dim) -> (horizon, dim)
+        elif arr.ndim == 1:
+            arr = arr[None, :]  # (dim,) -> (1, dim)
+        elif arr.ndim != 2:
+            raise ValueError(f"Unexpected policy action shape: {arr.shape}")
+
+        # Trim or pad to target action_dim for downstream 7-DoF execution compatibility
+        target_dim = self._meta.action_dim
+        horizon = min(arr.shape[0], self._meta.action_horizon)
+        trimmed = arr[:horizon]
+        if trimmed.shape[1] == target_dim:
+            return trimmed
+        out = np.zeros((horizon, target_dim), dtype=np.float64)
+        copy_d = min(trimmed.shape[1], target_dim)
+        out[:, :copy_d] = trimmed[:, :copy_d]
+        return out
 
 
 class RuntimeInferenceServer:
