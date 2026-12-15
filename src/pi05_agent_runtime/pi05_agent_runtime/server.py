@@ -180,9 +180,6 @@ class LeRobotVLAPolicyBackend:
             policy = policy_cls.from_pretrained(self._model_id)
             policy.eval()
             policy.to(dev)
-            if dev.startswith("cuda") and self._dtype in {"bfloat16", "bf16", "float16", "fp16"}:
-                target_dt = torch.bfloat16 if self._dtype in {"bfloat16", "bf16"} else torch.float16
-                policy.to(dtype=target_dt)
             self._policy = policy
             self._device = dev
             self._sync_metadata_from_policy(policy, dev)
@@ -217,7 +214,7 @@ class LeRobotVLAPolicyBackend:
 
         try:
             chunks = self._sample_policy_chunks(request)
-        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        except (AssertionError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
             return VLAActionResponse(
                 ok=False,
                 error=f"LeRobot inference failed: {exc}",
@@ -279,11 +276,13 @@ class LeRobotVLAPolicyBackend:
                 ("lerobot.common.policies.act.modeling_act", "ACTPolicy"),
             ),
         }
+        last_err: Exception | None = None
         for mod_name, cls_name in candidates.get(kind, ()):
             try:
                 mod = importlib.import_module(mod_name)
                 return getattr(mod, cls_name)
-            except (ImportError, AttributeError):
+            except (ImportError, AttributeError) as exc:
+                last_err = exc
                 continue
 
         # Generic factory fallback across LeRobot versions
@@ -291,23 +290,28 @@ class LeRobotVLAPolicyBackend:
             try:
                 mod = importlib.import_module(factory_mod)
                 return mod.get_policy_class(kind)
-            except (ImportError, AttributeError, ValueError):
+            except (ImportError, AttributeError, ValueError) as exc:
+                last_err = exc
                 continue
-        raise ImportError(f"Could not resolve LeRobot policy class for policy_type='{kind}'")
+        raise ImportError(
+            f"Could not resolve LeRobot policy class for policy_type='{kind}': {last_err}"
+        )
 
     def _sync_metadata_from_policy(self, policy: Any, device: str) -> None:
+        self._sanitize_normalization_stats(policy)
         cfg = getattr(policy, "config", None)
-        horizon = int(
+        raw_horizon = int(
             getattr(cfg, "n_action_steps", None)
             or getattr(cfg, "chunk_size", None)
             or self._meta.action_horizon
         )
+        horizon = min(raw_horizon, self._meta.action_horizon)
         act_dim = self._meta.action_dim
         out_feats = getattr(cfg, "output_features", None)
         if isinstance(out_feats, dict) and "action" in out_feats:
             shape = getattr(out_feats["action"], "shape", None)
             if shape and len(shape) > 0:
-                act_dim = int(shape[-1])
+                act_dim = max(self._meta.action_dim, int(shape[-1]))
         self._meta = ModelMetadata(
             backend="lerobot",
             model_name=self._model_id,
@@ -315,6 +319,38 @@ class LeRobotVLAPolicyBackend:
             action_horizon=horizon,
             action_dim=act_dim,
         )
+
+    @staticmethod
+    def _sanitize_normalization_stats(policy: Any) -> None:
+        """Fill non-finite (inf/nan) normalization buffers/params on base checkpoints with identity stats."""
+        try:
+            import torch
+        except ImportError:
+            return
+        for attr in ("normalize_inputs", "normalize_targets", "unnormalize_outputs"):
+            mod = getattr(policy, attr, None)
+            if mod is None:
+                continue
+            tensors: list[tuple[str, Any]] = []
+            if hasattr(mod, "named_buffers"):
+                tensors.extend(mod.named_buffers())
+            if hasattr(mod, "named_parameters"):
+                tensors.extend(mod.named_parameters())
+            for name, buf in tensors:
+                if not isinstance(buf, torch.Tensor) or not buf.is_floating_point():
+                    continue
+                if torch.isfinite(buf).all():
+                    continue
+                low = name.lower()
+                if "std" in low or "max" in low:
+                    fill = 1.0
+                elif "min" in low:
+                    fill = -1.0
+                else:
+                    fill = 0.0
+                buf.data = torch.where(
+                    torch.isfinite(buf.data), buf.data, torch.full_like(buf.data, fill)
+                )
 
     def _sample_policy_chunks(self, request: VLAActionRequest) -> np.ndarray:
         rgb = self._decode_rgb(request.image_b64)
@@ -347,7 +383,21 @@ class LeRobotVLAPolicyBackend:
             return self._policy.select_action(batch)
 
         if torch_mod is not None:
+            use_amp = self._device.startswith("cuda") and self._dtype in {
+                "bfloat16",
+                "bf16",
+                "float16",
+                "fp16",
+            }
             with torch_mod.inference_mode():
+                if use_amp:
+                    amp_dt = (
+                        torch_mod.bfloat16
+                        if self._dtype in {"bfloat16", "bf16"}
+                        else torch_mod.float16
+                    )
+                    with torch_mod.amp.autocast("cuda", dtype=amp_dt):
+                        return _call()
                 return _call()
         return _call()
 
