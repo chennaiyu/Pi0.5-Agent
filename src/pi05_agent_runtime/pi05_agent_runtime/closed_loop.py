@@ -179,18 +179,18 @@ class DualSystemClosedLoopController:
             last_attr = dec.attribution
             last_rec = dec.recommended_recovery
 
-            # Safe Conformal Rollback: if active residual failed to prevent interruption, damp trust
-            if report.max_residual_beta > 0.0:
-                self._client.report_residual_feedback(
-                    ResidualFeedbackRequest(
-                        context_key=instruction,
-                        improved=False,
-                        context_embedding=context_embedding,
+            # Safe Conformal Rollback: roll back immediately if no recovery handler can refine it,
+            # or if recovery budget is exhausted while an active residual failed to prevent fault.
+            if on_recovery is None:
+                if report.max_residual_beta > 0.0:
+                    self._client.report_residual_feedback(
+                        ResidualFeedbackRequest(
+                            context_key=instruction,
+                            improved=False,
+                            context_embedding=context_embedding,
+                        )
                     )
-                )
-                rolled_back = True
-
-            if on_recovery is None or attempt >= self._max_recoveries:
+                    rolled_back = True
                 return ClosedLoopEpisodeResult(
                     success=False,
                     executed_steps=executed_total,
@@ -204,8 +204,67 @@ class DualSystemClosedLoopController:
                     decisions=tuple(decisions),
                 )
 
+            if attempt >= self._max_recoveries:
+                # Recovery budget exhausted: let System 1 finish remaining steps instead of hard abort
+                if remaining_steps > 0:
+                    tail_offset = executed_total
+
+                    def _tail_req(
+                        local_i: int,
+                        *,
+                        _offset: int = tail_offset,
+                    ) -> VLAActionRequest:
+                        return build_request(_offset + local_i)
+
+                    def _tail_continue(
+                        _local_step: int,
+                        _safe_act: tuple[float, ...],
+                        _resp: VLAActionResponse,
+                    ) -> bool:
+                        return not (is_done is not None and is_done())
+
+                    tail = self._executor.run_rollout(
+                        total_steps=remaining_steps,
+                        build_request=_tail_req,
+                        apply_action=apply_action,
+                        should_continue=_tail_continue,
+                    )
+                    executed_total += tail.executed_steps
+                    total_stall_ms += tail.total_stall_ms
+                done_ok = bool(is_done is not None and is_done())
+                if not done_ok and report.max_residual_beta > 0.0:
+                    self._client.report_residual_feedback(
+                        ResidualFeedbackRequest(
+                            context_key=instruction,
+                            improved=False,
+                            context_embedding=context_embedding,
+                        )
+                    )
+                    rolled_back = True
+                return ClosedLoopEpisodeResult(
+                    success=done_ok,
+                    executed_steps=executed_total,
+                    interruptions=interruptions,
+                    recoveries_succeeded=recoveries_succeeded,
+                    distilled_count=distilled_count,
+                    rolled_back=rolled_back,
+                    total_stall_ms=round(total_stall_ms, 2),
+                    last_attribution=last_attr,
+                    last_recovery=last_rec,
+                    decisions=tuple(decisions),
+                )
+
             rec_outcome = on_recovery(dec, executed_total)
             if not rec_outcome.recovered:
+                if report.max_residual_beta > 0.0:
+                    self._client.report_residual_feedback(
+                        ResidualFeedbackRequest(
+                            context_key=instruction,
+                            improved=False,
+                            context_embedding=context_embedding,
+                        )
+                    )
+                    rolled_back = True
                 return ClosedLoopEpisodeResult(
                     success=False,
                     executed_steps=executed_total,

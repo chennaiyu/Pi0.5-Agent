@@ -490,3 +490,130 @@ def test_dinov2_encoder_falls_back_gracefully_without_gpu_deps() -> None:
     vec = enc.encode(img)
     assert vec.ndim == 1 and vec.size > 0
     assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-6
+
+
+def test_max_normalized_conformal_prevents_high_variance_modality_drowning() -> None:
+    rng = random.Random(33)
+    # Nominal calibration episodes where action_variance occasionally spikes high (0.09)
+    # while proprio_residual stays tightly bounded (~0.10).
+    cal_eps: list[list[NonconformitySignal]] = []
+    for _ in range(40):
+        ep = [
+            NonconformitySignal(
+                visual_drift=max(0.0, rng.gauss(0.02, 0.005)),
+                action_variance=0.09 if step_i == 4 else max(0.0, rng.gauss(0.005, 0.002)),
+                residual_3d=0.05,
+                proprio_residual=max(0.0, rng.gauss(0.10, 0.03)),
+            )
+            for step_i in range(8)
+        ]
+        cal_eps.append(ep)
+
+    arb_sum = ConformalArbitrator(alpha=0.10, mode="split", aggregation="sum")
+    arb_sum.calibrate_episodes(cal_eps)
+    arb_max = ConformalArbitrator(alpha=0.10, mode="split", aggregation="max_normalized")
+    arb_max.calibrate_episodes(cal_eps)
+
+    # Pure contact jam: visual=0.02, action_var=0.005, proprio_residual=0.85 (moderate vs action spike)
+    jam_sig = NonconformitySignal(
+        visual_drift=0.02, action_variance=0.005, residual_3d=0.05, proprio_residual=0.85
+    )
+    dec_max = arb_max.step(jam_sig)
+    assert dec_max.should_interrupt is True
+    assert dec_max.attribution is FailureAttribution.CONTACT_OR_PROPRIO_FAULT
+    # Meanwhile sum-mode threshold is inflated by action_variance spike
+    assert arb_sum.quantile_threshold > arb_max.quantile_threshold
+
+
+def test_few_shot_residual_adapter_is_spatially_invariant() -> None:
+    adapter = ResidualActionAdapter(action_dim=7, max_delta_norm=0.5, ramp_samples=1)
+    adapter.record_recovery(
+        RecoveryDemo(
+            context_key="pick bowl",
+            feature=(-0.10, 0.05, 0.80),
+            action_delta=(0.35, -0.30, 0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+    )
+    # Query at a very different workspace pose: few-shot constant bias must NOT flip sign!
+    pred_far = adapter.predict_delta("pick bowl", (0.25, -0.20, 0.65))
+    assert pred_far[0] > 0.30
+    assert pred_far[1] < -0.25
+
+
+def test_persistence_aligned_conformal_ignores_single_frame_spike_and_catches_sustained_fault() -> (
+    None
+):
+    rng = random.Random(77)
+    # Nominal rollouts each contain a single 1-frame transient grasp contact spike (proprio=2.8),
+    # while sustained nominal proprio stays ~0.35.
+    cal_eps: list[list[NonconformitySignal]] = []
+    for _ in range(30):
+        ep = [
+            NonconformitySignal(
+                visual_drift=max(0.0, rng.gauss(0.01, 0.003)),
+                action_variance=max(0.0, rng.gauss(0.002, 0.0005)),
+                residual_3d=0.0,
+                proprio_residual=2.8 if step_i == 5 else max(0.0, rng.gauss(0.35, 0.08)),
+            )
+            for step_i in range(12)
+        ]
+        cal_eps.append(ep)
+
+    arb = ConformalArbitrator(
+        alpha=0.10, mode="split", aggregation="max_normalized", min_consecutive=3
+    )
+    arb.calibrate_episodes(cal_eps)
+
+    # A 1-frame spike must NOT trigger false alarm
+    arb.reset_episode()
+    assert not arb.step(
+        NonconformitySignal(visual_drift=0.01, action_variance=0.002, proprio_residual=2.8)
+    ).should_interrupt
+    assert not arb.step(
+        NonconformitySignal(visual_drift=0.01, action_variance=0.002, proprio_residual=0.35)
+    ).should_interrupt
+
+    # Sustained moderate fault (1.6 for 3 consecutive steps) MUST trigger!
+    arb.reset_episode()
+    fault = NonconformitySignal(visual_drift=0.01, action_variance=0.002, proprio_residual=1.6)
+    d1 = arb.step(fault)
+    d2 = arb.step(fault)
+    d3 = arb.step(fault)
+    assert not d1.should_interrupt and not d2.should_interrupt
+    assert d3.should_interrupt is True
+    assert d3.attribution is FailureAttribution.CONTACT_OR_PROPRIO_FAULT
+
+
+def test_bonferroni_conformal_isolates_heavy_tail_modality_and_preserves_attribution() -> None:
+    rng = random.Random(99)
+    cal_eps: list[list[NonconformitySignal]] = []
+    for ep_i in range(25):
+        ep = [
+            NonconformitySignal(
+                visual_drift=max(0.0, rng.gauss(0.002, 0.0005)),
+                # Heavy-tailed spike in action_variance on 1 episode must NOT inflate proprio bound
+                action_variance=0.04 if (ep_i == 0 and step_i in (3, 4, 5)) else 0.0002,
+                residual_3d=0.0,
+                proprio_residual=max(0.0, rng.gauss(0.45, 0.12)),
+            )
+            for step_i in range(10)
+        ]
+        cal_eps.append(ep)
+
+    arb = ConformalArbitrator(alpha=0.10, mode="split", aggregation="bonferroni", min_consecutive=3)
+    q_hat = arb.calibrate_episodes(cal_eps)
+    assert q_hat == 1.0
+
+    # 1. Sustained proprio fault triggers cleanly despite action_variance outlier in cal set
+    arb.reset_episode()
+    jam = NonconformitySignal(visual_drift=0.002, action_variance=0.0003, proprio_residual=2.2)
+    decs = [arb.step(jam) for _ in range(3)]
+    assert decs[-1].should_interrupt is True
+    assert decs[-1].attribution is FailureAttribution.CONTACT_OR_PROPRIO_FAULT
+
+    # 2. Visual shift with minor action_variance jitter MUST attribute to PERCEPTION_SHIFT
+    arb.reset_episode()
+    vis = NonconformitySignal(visual_drift=0.45, action_variance=0.003, proprio_residual=0.5)
+    v_decs = [arb.step(vis) for _ in range(3)]
+    assert v_decs[-1].should_interrupt is True
+    assert v_decs[-1].attribution is FailureAttribution.PERCEPTION_SHIFT

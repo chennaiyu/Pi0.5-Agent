@@ -207,31 +207,41 @@ class ConformalArbitrator:
         *,
         alpha: float = 0.05,
         mode: str = "martingale",
+        aggregation: str = "sum",
         weights: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
         scorer: DecisionCriticalScorer | None = None,
         kappa: float = 0.5,
         aci_gamma: float = 0.05,
         alpha_bounds: tuple[float, float] = (0.005, 0.50),
+        min_consecutive: int = 1,
     ) -> None:
         if not 0.0 < alpha < 1.0:
             raise ValueError("alpha must lie strictly in (0, 1)")
         if mode not in {"split", "martingale", "aci"}:
             raise ValueError("mode must be 'split', 'martingale', or 'aci'")
+        if aggregation not in {"sum", "max_normalized", "bonferroni"}:
+            raise ValueError("aggregation must be 'sum', 'max_normalized', or 'bonferroni'")
         if not 0.0 < kappa < 1.0:
             raise ValueError("kappa must lie strictly in (0, 1)")
         if aci_gamma <= 0.0:
             raise ValueError("aci_gamma must be positive")
+        if min_consecutive < 1:
+            raise ValueError("min_consecutive must be >= 1")
 
         self._alpha = alpha
         self._alpha_t = alpha
         self._aci_gamma = aci_gamma
         self._alpha_min, self._alpha_max = alpha_bounds
         self._mode = mode
+        self._aggregation = aggregation
+        self._min_consecutive = min_consecutive
+        self._consecutive_hits = 0
         self._scorer = scorer or DecisionCriticalScorer(weights=weights)
         self._kappa = kappa
 
         self._centers: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
         self._scales: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+        self._modality_envelopes: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
         self._cal_scores: tuple[float, ...] = ()
         self._quantile_threshold: float = 3.0
         self._wealth: float = 1.0
@@ -270,8 +280,9 @@ class ConformalArbitrator:
         return self._episode_calibrated
 
     def reset_episode(self) -> None:
-        """Reset online martingale wealth to 1.0 at the start of each trajectory."""
+        """Reset online martingale wealth and persistence counter at the start of each trajectory."""
         self._wealth = 1.0
+        self._consecutive_hits = 0
 
     def reset_aci(self) -> None:
         """Reset Adaptive Conformal Inference level alpha_t back to nominal target alpha."""
@@ -306,9 +317,12 @@ class ConformalArbitrator:
 
         flat = [sig for ep in non_empty for sig in ep]
         self._fit_normalization(flat)
-        ep_max_scores = sorted(max(self._score(sig)[0] for sig in ep) for ep in non_empty)
+        self._fit_modality_envelopes(non_empty)
+        ep_max_scores = sorted(self._episode_sustained_score(ep) for ep in non_empty)
         self._cal_scores = tuple(ep_max_scores)
-        self._quantile_threshold = self._quantile_for_alpha(self._alpha)
+        self._quantile_threshold = (
+            1.0 if self._aggregation == "bonferroni" else self._quantile_for_alpha(self._alpha)
+        )
         self._episode_calibrated = True
         self.reset_episode()
         self.reset_aci()
@@ -358,9 +372,12 @@ class ConformalArbitrator:
         norm_fail = [self._normalize(s) for s in train_failures]
         self._scorer.fit(norm_nom, norm_fail, criticality_hints=criticality_hints)
 
-        ep_max_scores = sorted(max(self._score(sig)[0] for sig in ep) for ep in cal_non_empty)
+        self._fit_modality_envelopes(cal_non_empty)
+        ep_max_scores = sorted(self._episode_sustained_score(ep) for ep in cal_non_empty)
         self._cal_scores = tuple(ep_max_scores)
-        self._quantile_threshold = self._quantile_for_alpha(self._alpha)
+        self._quantile_threshold = (
+            1.0 if self._aggregation == "bonferroni" else self._quantile_for_alpha(self._alpha)
+        )
         self._episode_calibrated = True
         self.reset_episode()
         self.reset_aci()
@@ -389,16 +406,22 @@ class ConformalArbitrator:
         eff_alpha = self._alpha
         if self._mode == "split":
             threshold = self._quantile_threshold
-            triggered = total_score > threshold
+            raw_triggered = total_score > threshold
         elif self._mode == "aci":
             eff_alpha = self._alpha_t
             threshold = self._quantile_for_alpha(eff_alpha)
-            triggered = total_score > threshold
+            raw_triggered = total_score > threshold
             if auto_aci_update:
-                self.observe_aci_feedback(miscovered=triggered)
+                self.observe_aci_feedback(miscovered=raw_triggered)
         else:
             threshold = 1.0 / self._alpha
-            triggered = self._wealth >= threshold
+            raw_triggered = self._wealth >= threshold
+
+        if raw_triggered:
+            self._consecutive_hits += 1
+        else:
+            self._consecutive_hits = 0
+        triggered = self._consecutive_hits >= self._min_consecutive
 
         if not triggered:
             return ArbitrationDecision(
@@ -437,11 +460,12 @@ class ConformalArbitrator:
             self._median(res_vals),
             self._median(prop_vals),
         )
+        scale_floor = 0.005 if self._aggregation == "bonferroni" else 1e-3
         self._scales = (
-            self._robust_scale(vis_vals, self._centers[0]),
-            self._robust_scale(act_vals, self._centers[1]),
-            self._robust_scale(res_vals, self._centers[2]),
-            self._robust_scale(prop_vals, self._centers[3]),
+            self._robust_scale(vis_vals, self._centers[0], floor=scale_floor),
+            self._robust_scale(act_vals, self._centers[1], floor=scale_floor),
+            self._robust_scale(res_vals, self._centers[2], floor=scale_floor),
+            self._robust_scale(prop_vals, self._centers[3], floor=scale_floor),
         )
 
     def _quantile_for_alpha(self, alpha: float) -> float:
@@ -459,11 +483,64 @@ class ConformalArbitrator:
         np_res = max(0.0, (signal.proprio_residual - self._centers[3]) / self._scales[3])
         return (nv, na, nr, np_res)
 
+    def _sustained_window_max(self, values: Sequence[float]) -> float:
+        """Return max_t min(v[t-m+1..t]), the exact event statistic for m-step persistence."""
+        if not values:
+            return 0.0
+        m = self._min_consecutive
+        if m <= 1 or len(values) < m:
+            return max(values)
+        return max(min(values[i - m + 1 : i + 1]) for i in range(m - 1, len(values)))
+
+    def _episode_sustained_score(self, episode: Sequence[NonconformitySignal]) -> float:
+        """Compute exact finite-sample trajectory supremum aligned with min_consecutive."""
+        step_scores = [self._score(sig)[0] for sig in episode]
+        return self._sustained_window_max(step_scores)
+
+    def _fit_modality_envelopes(
+        self, nominal_episodes: Sequence[Sequence[NonconformitySignal]]
+    ) -> None:
+        """Compute per-modality nominal sustained-envelope or Bonferroni conformal quantiles."""
+        if self._aggregation == "sum":
+            self._modality_envelopes = (1.0, 1.0, 1.0, 1.0)
+            return
+        per_mod_max: list[list[float]] = [[], [], [], []]
+        for ep in nominal_episodes:
+            comp_list = [self._scorer.score_components(self._normalize(s))[1] for s in ep]
+            for k in range(4):
+                per_mod_max[k].append(self._sustained_window_max([c[k] for c in comp_list]))
+
+        if self._aggregation == "bonferroni":
+            n = len(nominal_episodes)
+            k_active = max(1, sum(1 for vals in per_mod_max if max(vals, default=0.0) > 0.05))
+            alpha_k = min(0.5, self._alpha / float(k_active))
+            rank = math.ceil((n + 1) * (1.0 - alpha_k))
+            idx = min(n - 1, max(0, rank - 1))
+            envelopes = [max(sorted(per_mod_max[k])[idx], 1.0) for k in range(4)]
+            self._modality_envelopes = (envelopes[0], envelopes[1], envelopes[2], envelopes[3])
+            return
+
+        envelopes = []
+        for k in range(4):
+            ordered = sorted(per_mod_max[k])
+            idx = min(len(ordered) - 1, max(0, math.ceil(0.85 * len(ordered)) - 1))
+            envelopes.append(max(ordered[idx], 0.5))
+        self._modality_envelopes = (envelopes[0], envelopes[1], envelopes[2], envelopes[3])
+
     def _score(
         self, signal: NonconformitySignal
     ) -> tuple[float, tuple[float, float, float, float]]:
         norm = self._normalize(signal)
-        return self._scorer.score_components(norm)
+        total, weighted = self._scorer.score_components(norm)
+        if self._aggregation in {"max_normalized", "bonferroni"}:
+            scaled = (
+                round(weighted[0] / self._modality_envelopes[0], 4),
+                round(weighted[1] / self._modality_envelopes[1], 4),
+                round(weighted[2] / self._modality_envelopes[2], 4),
+                round(weighted[3] / self._modality_envelopes[3], 4),
+            )
+            return max(scaled), scaled
+        return total, weighted
 
     def _conformal_p_value(self, score: float) -> float:
         if not self._cal_scores:
@@ -507,12 +584,10 @@ class ConformalArbitrator:
         return 0.5 * (ordered[mid - 1] + ordered[mid])
 
     @staticmethod
-    def _robust_scale(values: Sequence[float], center: float) -> float:
+    def _robust_scale(values: Sequence[float], center: float, *, floor: float = 1e-3) -> float:
         abs_dev = sorted(abs(v - center) for v in values)
         mad = abs_dev[len(abs_dev) // 2]
-        if mad > 1e-6:
-            return 1.4826 * mad
         mean = sum(values) / len(values)
         var = sum((v - mean) ** 2 for v in values) / max(1, len(values) - 1)
         std = math.sqrt(var)
-        return max(std, 0.05)
+        return max(1.4826 * mad, std, floor)

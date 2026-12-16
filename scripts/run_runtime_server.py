@@ -115,7 +115,7 @@ def main() -> int:
             max_delta_norm=args.residual_max_norm,
             ramp_samples=args.residual_ramp,
         ),
-        visual_drift_estimator=VisualDriftEstimator(encoder=vis_enc),
+        visual_drift_estimator=VisualDriftEstimator(encoder=vis_enc, ema_alpha=0.25),
     )
     print(
         f"Starting Pi0.5-Agent Runtime Server on http://{args.host}:{args.port} "

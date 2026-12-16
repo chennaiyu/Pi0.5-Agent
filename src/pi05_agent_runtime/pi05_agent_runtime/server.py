@@ -801,6 +801,9 @@ class RuntimeInferenceServer:
                         beta = residual.gate_beta(req.instruction, req.context_embedding)
                         chunk = resp.action_chunk
                         if beta > 0.0:
+                            delta_vec = residual.predict_delta(
+                                req.instruction, feat, req.context_embedding
+                            )
                             chunk = residual.apply_to_chunk(
                                 req.instruction,
                                 feat,
@@ -808,6 +811,7 @@ class RuntimeInferenceServer:
                                 req.context_embedding,
                             )
                             meta["residual_beta"] = beta
+                            meta["residual_delta"] = list(delta_vec)
 
                         resp = VLAActionResponse(
                             ok=True,

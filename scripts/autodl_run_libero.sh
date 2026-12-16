@@ -12,11 +12,12 @@ MODEL_ID="${MODEL_ID:-lerobot/smolvla_libero}"
 POLICY_TYPE="${POLICY_TYPE:-auto}"
 VISUAL_ENCODER="${VISUAL_ENCODER:-spatial}"
 SUITE="${SUITE:-libero_spatial}"
-TASKS="${TASKS:-5}"
+TASKS="${TASKS:-10}"
 CAL_EPISODES="${CAL_EPISODES:-10}"
 MAX_STEPS="${MAX_STEPS:-220}"
 NUM_SAMPLES="${NUM_SAMPLES:-2}"
 ALPHA="${ALPHA:-0.10}"
+PERTURBATIONS="${PERTURBATIONS:-none,lighting_shift,contact_jam,action_bias}"
 PORT="${PORT:-8090}"
 AUTO_SHUTDOWN="${AUTO_SHUTDOWN:-0}"
 
@@ -52,6 +53,8 @@ python "${REPO_DIR}/scripts/run_runtime_server.py" \
   --dtype bfloat16 \
   --device cuda \
   --visual-encoder "${VISUAL_ENCODER}" \
+  --residual-ramp 1 \
+  --residual-max-norm 0.65 \
   --preload \
   >"${OUT_DIR}/vla_server.log" 2>&1 &
 SERVER_PID=$!
@@ -79,6 +82,8 @@ python "${REPO_DIR}/scripts/run_libero_dual_system.py" \
   --max-steps "${MAX_STEPS}" \
   --num-samples "${NUM_SAMPLES}" \
   --alpha "${ALPHA}" \
+  --perturbations "${PERTURBATIONS}" \
+  --record-demo \
   --output-dir "${OUT_DIR}" \
   | tee "${OUT_DIR}/eval_stdout.log"
 

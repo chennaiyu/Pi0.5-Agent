@@ -231,13 +231,22 @@ class ResidualActionAdapter:
     def _refit_context(self, key: str) -> None:
         bucket = self._demos[key]
         feat_dim = max(len(d.feature) for d in bucket)
-        x_rows = [self._pad_and_augment(d.feature, feat_dim) for d in bucket]
         y_rows = [np.asarray(d.action_delta, dtype=np.float64) for d in bucket]
-        x_mat = np.stack(x_rows, axis=0)
         y_mat = np.stack(y_rows, axis=0)
 
-        reg = self._l2_reg * np.eye(feat_dim + 1, dtype=np.float64)
-        self._weights[key] = np.linalg.solve(x_mat.T @ x_mat + reg, x_mat.T @ y_mat)
+        if len(bucket) < 4:
+            # Few-shot regime (<4 recoveries): fit a spatially-invariant constant bias head with
+            # recency weighting so closed-loop integral refinements converge without sign flips.
+            w_mat = np.zeros((feat_dim + 1, self._action_dim), dtype=np.float64)
+            recency = np.power(2.0, np.arange(len(bucket), dtype=np.float64))
+            recency /= float(np.sum(recency))
+            w_mat[-1, :] = recency @ y_mat
+            self._weights[key] = w_mat
+        else:
+            x_rows = [self._pad_and_augment(d.feature, feat_dim) for d in bucket]
+            x_mat = np.stack(x_rows, axis=0)
+            reg = self._l2_reg * np.eye(feat_dim + 1, dtype=np.float64)
+            self._weights[key] = np.linalg.solve(x_mat.T @ x_mat + reg, x_mat.T @ y_mat)
 
         # Update normalized semantic prototype for similarity gating
         embeds = [self._resolve_embedding(d.context_key, d.context_embedding) for d in bucket]
