@@ -13,11 +13,13 @@ POLICY_TYPE="${POLICY_TYPE:-auto}"
 VISUAL_ENCODER="${VISUAL_ENCODER:-spatial}"
 SUITE="${SUITE:-libero_spatial}"
 TASKS="${TASKS:-10}"
-CAL_EPISODES="${CAL_EPISODES:-10}"
+CAL_INIT_STATES="${CAL_INIT_STATES:-5}"
+TEST_INIT_START="${TEST_INIT_START:-5}"
+EVAL_EPISODES_PER_TASK="${EVAL_EPISODES_PER_TASK:-3}"
 MAX_STEPS="${MAX_STEPS:-220}"
 NUM_SAMPLES="${NUM_SAMPLES:-2}"
 ALPHA="${ALPHA:-0.10}"
-PERTURBATIONS="${PERTURBATIONS:-none,lighting_shift,contact_jam,action_bias}"
+PERTURBATIONS="${PERTURBATIONS:-none,action_bias,gain_drop,mujoco_damping}"
 PORT="${PORT:-8090}"
 AUTO_SHUTDOWN="${AUTO_SHUTDOWN:-0}"
 
@@ -78,7 +80,9 @@ python "${REPO_DIR}/scripts/run_libero_dual_system.py" \
   --suite "${SUITE}" \
   --server-url "http://127.0.0.1:${PORT}" \
   --tasks "${TASKS}" \
-  --cal-episodes "${CAL_EPISODES}" \
+  --cal-init-states "${CAL_INIT_STATES}" \
+  --test-init-start "${TEST_INIT_START}" \
+  --eval-episodes-per-task "${EVAL_EPISODES_PER_TASK}" \
   --max-steps "${MAX_STEPS}" \
   --num-samples "${NUM_SAMPLES}" \
   --alpha "${ALPHA}" \

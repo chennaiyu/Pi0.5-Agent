@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
@@ -246,6 +246,7 @@ class ConformalArbitrator:
         self._quantile_threshold: float = 3.0
         self._wealth: float = 1.0
         self._episode_calibrated: bool = False
+        self._group_arbitrators: dict[str, ConformalArbitrator] = {}
 
     @property
     def alpha(self) -> float:
@@ -279,14 +280,23 @@ class ConformalArbitrator:
     def is_episode_calibrated(self) -> bool:
         return self._episode_calibrated
 
+    @property
+    def mondrian_groups(self) -> tuple[str, ...]:
+        """Return calibrated Mondrian group identifiers (empty if pooled-only)."""
+        return tuple(sorted(self._group_arbitrators.keys()))
+
     def reset_episode(self) -> None:
         """Reset online martingale wealth and persistence counter at the start of each trajectory."""
         self._wealth = 1.0
         self._consecutive_hits = 0
+        for sub in self._group_arbitrators.values():
+            sub.reset_episode()
 
     def reset_aci(self) -> None:
         """Reset Adaptive Conformal Inference level alpha_t back to nominal target alpha."""
         self._alpha_t = self._alpha
+        for sub in self._group_arbitrators.values():
+            sub.reset_aci()
 
     def calibrate(self, nominal_signals: Sequence[NonconformitySignal]) -> float:
         """Calibrate normalization scales and step-level conformal quantile on nominal rollouts."""
@@ -305,6 +315,8 @@ class ConformalArbitrator:
     def calibrate_episodes(
         self,
         nominal_episodes: Sequence[Sequence[NonconformitySignal]],
+        *,
+        min_episodes: int = 5,
     ) -> float:
         """Calibrate on trajectory-level supremum scores (max_t S_t) to handle temporal correlation.
 
@@ -312,8 +324,8 @@ class ConformalArbitrator:
         are strongly Markov-correlated, guaranteeing P(exists t: S_t > q_hat) <= alpha.
         """
         non_empty = [ep for ep in nominal_episodes if len(ep) > 0]
-        if len(non_empty) < 5:
-            raise ValueError("Need at least 5 non-empty nominal calibration episodes")
+        if len(non_empty) < min_episodes:
+            raise ValueError(f"Need at least {min_episodes} non-empty nominal calibration episodes")
 
         flat = [sig for ep in non_empty for sig in ep]
         self._fit_normalization(flat)
@@ -324,9 +336,52 @@ class ConformalArbitrator:
             1.0 if self._aggregation == "bonferroni" else self._quantile_for_alpha(self._alpha)
         )
         self._episode_calibrated = True
+        self._group_arbitrators.clear()
         self.reset_episode()
         self.reset_aci()
         return self._quantile_threshold
+
+    def calibrate_mondrian_episodes(
+        self,
+        grouped_nominal_episodes: Mapping[str, Sequence[Sequence[NonconformitySignal]]],
+        *,
+        min_group_episodes: int = 3,
+    ) -> dict[str, float]:
+        """Mondrian (group-conditioned) trajectory-level conformal calibration.
+
+        Calibrates an independent conformal quantile per task/contact stratum so heterogeneous
+        high-contact tasks never inflate the threshold of low-contact tasks, while keeping a
+        pooled global fallback for unseen or under-sampled groups:
+            P(FA | G = g) <= alpha   for every calibrated stratum g.
+        """
+        pooled = [
+            ep
+            for eps in grouped_nominal_episodes.values()
+            for ep in eps
+            if len(ep) > 0
+        ]
+        if len(pooled) < 5:
+            raise ValueError("Need at least 5 total non-empty episodes for Mondrian calibration")
+
+        global_q = self.calibrate_episodes(pooled)
+        thresholds: dict[str, float] = {"__global__": global_q}
+        for group_id, eps in grouped_nominal_episodes.items():
+            valid = [ep for ep in eps if len(ep) > 0]
+            if len(valid) < min_group_episodes:
+                continue
+            sub = ConformalArbitrator(
+                alpha=self._alpha,
+                mode=self._mode,
+                aggregation=self._aggregation,
+                weights=self._scorer.weights,
+                kappa=self._kappa,
+                aci_gamma=self._aci_gamma,
+                alpha_bounds=(self._alpha_min, self._alpha_max),
+                min_consecutive=self._min_consecutive,
+            )
+            thresholds[group_id] = sub.calibrate_episodes(valid, min_episodes=min_group_episodes)
+            self._group_arbitrators[group_id] = sub
+        return thresholds
 
     def fit_scorer_and_calibrate(
         self,
@@ -395,8 +450,13 @@ class ConformalArbitrator:
         signal: NonconformitySignal,
         *,
         auto_aci_update: bool = True,
+        group: str | None = None,
     ) -> ArbitrationDecision:
         """Evaluate one live telemetry sample and decide whether System 2 (RUA) must intervene."""
+        if group is not None and group in self._group_arbitrators:
+            return self._group_arbitrators[group].step(
+                signal, auto_aci_update=auto_aci_update
+            )
         total_score, norm_comp = self._score(signal)
         p_val = self._conformal_p_value(total_score)
 

@@ -1,5 +1,6 @@
 """Application layer use cases, dynamic 3D scene graph, skill registry, and RUA harness."""
 
+from .arx_dynamics import ARXDynamicsObserver, DisturbanceEstimate
 from .conformal_arbitrator import (
     ArbitrationDecision,
     ConformalArbitrator,
@@ -31,11 +32,13 @@ from .world_memory import InMemoryWorldModel
 
 __all__ = [
     "DEFAULT_INSPECT_CATALOG",
+    "ARXDynamicsObserver",
     "AgentOrchestrator",
     "ArbitrationDecision",
     "ConformalArbitrator",
     "DecisionCriticalScorer",
     "DeterministicRUAPolicy",
+    "DisturbanceEstimate",
     "DynamicSceneGraph",
     "ExpectedPostState",
     "FailureAttribution",

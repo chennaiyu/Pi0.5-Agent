@@ -118,12 +118,13 @@ class VLAActionResponse:
 
 @dataclass(frozen=True)
 class RecoveryDistillRequest:
-    """System 2 -> System 1 distillation payload carrying a verified recovery action delta."""
+    """System 2 -> System 1 distillation payload carrying verified affine recovery parameters."""
 
     context_key: str
     feature: tuple[float, ...]
     action_delta: tuple[float, ...]
     context_embedding: tuple[float, ...] = ()
+    action_scale: tuple[float, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +132,7 @@ class RecoveryDistillRequest:
             "feature": list(self.feature),
             "action_delta": list(self.action_delta),
             "context_embedding": list(self.context_embedding),
+            "action_scale": list(self.action_scale),
         }
 
     @classmethod
@@ -138,11 +140,13 @@ class RecoveryDistillRequest:
         raw_feat = data.get("feature") or []
         raw_delta = data.get("action_delta") or []
         raw_emb = data.get("context_embedding") or []
+        raw_scale = data.get("action_scale") or []
         return cls(
             context_key=str(data.get("context_key", "default")),
             feature=tuple(float(v) for v in raw_feat),
             action_delta=tuple(float(v) for v in raw_delta),
             context_embedding=tuple(float(v) for v in raw_emb),
+            action_scale=tuple(float(v) for v in raw_scale),
         )
 
 

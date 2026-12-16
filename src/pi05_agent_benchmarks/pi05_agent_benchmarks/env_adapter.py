@@ -44,7 +44,7 @@ class EmbodiedEnvAdapter(Protocol):
     @property
     def suite_name(self) -> str: ...
 
-    def reset(self, task_id: int = 0) -> EnvObservation: ...
+    def reset(self, task_id: int = 0, *, init_state_idx: int = 0) -> EnvObservation: ...
 
     def step(
         self, action_chunk: Sequence[Sequence[float]]
@@ -83,7 +83,7 @@ class LiberoEnvAdapter:
     def suite_name(self) -> str:
         return self._suite_name
 
-    def reset(self, task_id: int = 0) -> EnvObservation:
+    def reset(self, task_id: int = 0, *, init_state_idx: int = 0) -> EnvObservation:
         try:
             from libero.libero import benchmark, get_libero_path
             from libero.libero.envs import OffScreenRenderEnv
@@ -108,12 +108,13 @@ class LiberoEnvAdapter:
             camera_widths=self._image_width,
             camera_depths=True,
         )
-        self._env.seed(0)
+        self._env.seed(init_state_idx)
         raw_obs = self._env.reset()
         try:
             init_states = task_suite.get_task_init_states(task_id)
             if len(init_states) > 0:
-                raw_obs = self._env.set_init_state(init_states[0])
+                chosen = init_states[init_state_idx % len(init_states)]
+                raw_obs = self._env.set_init_state(chosen)
                 # Standard LIBERO 10-step object-settling warmup (no-op open gripper)
                 for _ in range(10):
                     raw_obs, _, _, _ = self._env.step([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0])
@@ -123,6 +124,48 @@ class LiberoEnvAdapter:
         self._step_index = 0
         self._last_done = False
         return self._convert_obs(raw_obs)
+
+    def apply_physics_shift(
+        self,
+        *,
+        damping_scale: float = 1.0,
+        mass_scale: float = 1.0,
+        friction_scale: float = 1.0,
+    ) -> dict[str, float]:
+        """Apply genuine persistent MuJoCo rigid-body physics shifts (damping / mass / friction).
+
+        Unlike action-level hacks, this mutates the live MuJoCo ``sim.model`` parameters directly
+        (never turned off mid-episode) to test real physical embodiment/payload drift.
+        """
+        if self._env is None:
+            raise RuntimeError("Call reset() before apply_physics_shift()")
+        inner = getattr(self._env, "env", self._env)
+        sim = getattr(inner, "sim", None)
+        if sim is None or not hasattr(sim, "model"):
+            return {"damping_scale": 1.0, "mass_scale": 1.0, "friction_scale": 1.0}
+
+        model = sim.model
+        if abs(damping_scale - 1.0) > 1e-6 and hasattr(model, "dof_damping"):
+            # Scale Panda arm joint DOFs (first 7 DOFs) to simulate heavy joint friction/wear
+            n_arm = min(7, int(model.dof_damping.shape[0]))
+            base = np.maximum(np.asarray(model.dof_damping[:n_arm], dtype=np.float64), 0.5)
+            model.dof_damping[:n_arm] = base * float(damping_scale)
+        if (
+            abs(mass_scale - 1.0) > 1e-6
+            and hasattr(model, "body_mass")
+            and int(model.body_mass.shape[0]) > 1
+        ):
+            # Scale non-world movable bodies (index >= 1) to simulate heavier arm/payload
+            model.body_mass[1:] = model.body_mass[1:] * float(mass_scale)
+        if abs(friction_scale - 1.0) > 1e-6 and hasattr(model, "geom_friction"):
+            model.geom_friction[:, 0] = model.geom_friction[:, 0] * float(friction_scale)
+        if hasattr(sim, "forward"):
+            sim.forward()
+        return {
+            "damping_scale": float(damping_scale),
+            "mass_scale": float(mass_scale),
+            "friction_scale": float(friction_scale),
+        }
 
     def step(
         self, action_chunk: Sequence[Sequence[float]]
@@ -211,7 +254,8 @@ class RoboCasaEnvAdapter:
     def suite_name(self) -> str:
         return self._env_name
 
-    def reset(self, task_id: int = 0) -> EnvObservation:
+    def reset(self, task_id: int = 0, *, init_state_idx: int = 0) -> EnvObservation:
+        del init_state_idx
         try:
             import robocasa  # noqa: F401
             import robosuite

@@ -67,12 +67,20 @@ class StubVLAPolicyBackend:
             )
 
         tx, ty, tz = request.target_pose_map or (0.3, 0.0, 0.75)
+        if request.target_pose_map is not None and len(request.proprioception) >= 3:
+            cx, cy, cz = (
+                float(request.proprioception[0]),
+                float(request.proprioception[1]),
+                float(request.proprioception[2]),
+            )
+        else:
+            cx, cy, cz = 0.0, 0.0, 0.8
         n = self._meta.action_horizon
         base_chunk = [
             [
-                tx / n,
-                ty / n,
-                (tz - 0.8) / n,
+                (tx - cx) / n,
+                (ty - cy) / n,
+                (tz - cz) / n,
                 0.0,
                 0.0,
                 0.0,
@@ -739,6 +747,7 @@ class RuntimeInferenceServer:
                         if body.get("clear_residual"):
                             residual._demos.clear()
                             residual._weights.clear()
+                            residual._scales.clear()
                             residual._prototypes.clear()
                             residual._trust.clear()
                         self._send_json(HTTPStatus.OK, {"ok": True})
@@ -752,6 +761,7 @@ class RuntimeInferenceServer:
                                 feature=dreq.feature,
                                 action_delta=dreq.action_delta,
                                 context_embedding=dreq.context_embedding,
+                                action_scale=dreq.action_scale,
                             )
                         )
                         self._send_json(
@@ -804,6 +814,9 @@ class RuntimeInferenceServer:
                             delta_vec = residual.predict_delta(
                                 req.instruction, feat, req.context_embedding
                             )
+                            scale_vec = residual.predict_scale(
+                                req.instruction, req.context_embedding
+                            )
                             chunk = residual.apply_to_chunk(
                                 req.instruction,
                                 feat,
@@ -812,6 +825,7 @@ class RuntimeInferenceServer:
                             )
                             meta["residual_beta"] = beta
                             meta["residual_delta"] = list(delta_vec)
+                            meta["residual_scale"] = list(scale_vec)
 
                         resp = VLAActionResponse(
                             ok=True,

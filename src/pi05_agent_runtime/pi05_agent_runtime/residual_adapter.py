@@ -35,12 +35,13 @@ def encode_context_text(text: str, *, dim: int = 64) -> npt.NDArray[np.float64]:
 
 @dataclass(frozen=True)
 class RecoveryDemo:
-    """Distilled System 2 recovery correction pairing state context with target action delta."""
+    """Distilled System 2 recovery correction pairing state context with affine action shift."""
 
     context_key: str
     feature: tuple[float, ...]
     action_delta: tuple[float, ...]
     context_embedding: tuple[float, ...] = ()
+    action_scale: tuple[float, ...] = ()
 
 
 class ResidualActionAdapter:
@@ -73,6 +74,7 @@ class ResidualActionAdapter:
 
         self._demos: dict[str, list[RecoveryDemo]] = {}
         self._weights: dict[str, npt.NDArray[np.float64]] = {}
+        self._scales: dict[str, npt.NDArray[np.float64]] = {}
         self._prototypes: dict[str, npt.NDArray[np.float64]] = {}
         self._trust: dict[str, float] = {}
 
@@ -208,6 +210,23 @@ class ResidualActionAdapter:
         gated = beta * raw_delta
         return tuple(round(float(v), 5) for v in gated)
 
+    def predict_scale(
+        self,
+        context_key: str,
+        context_embedding: Sequence[float] = (),
+    ) -> tuple[float, ...]:
+        """Predict bounded per-axis multiplicative gain compensation (1.0 when inactive/rolled back)."""
+        ones = (1.0,) * self._action_dim
+        matched_key, _ = self.match_context(context_key, context_embedding)
+        if matched_key is None:
+            return ones
+        beta = self.gate_beta(context_key, context_embedding)
+        s_vec = self._scales.get(matched_key)
+        if beta <= 0.0 or s_vec is None:
+            return ones
+        blended = 1.0 + beta * (s_vec - 1.0)
+        return tuple(round(float(v), 5) for v in blended)
+
     def apply_to_chunk(
         self,
         context_key: str,
@@ -215,14 +234,21 @@ class ResidualActionAdapter:
         base_chunk: Sequence[Sequence[float]],
         context_embedding: Sequence[float] = (),
     ) -> tuple[tuple[float, ...], ...]:
-        """Add bounded residual delta to every step of a frozen VLA action chunk."""
+        """Apply bounded affine adaptation ``s * a_base + delta`` to every step of a VLA chunk."""
         delta = self.predict_delta(context_key, feature, context_embedding)
-        if all(abs(d) < 1e-9 for d in delta):
+        scale = self.predict_scale(context_key, context_embedding)
+        no_delta = all(abs(d) < 1e-9 for d in delta)
+        no_scale = all(abs(s - 1.0) < 1e-9 for s in scale)
+        if no_delta and no_scale:
             return tuple(tuple(float(x) for x in row) for row in base_chunk)
         corrected: list[tuple[float, ...]] = []
         for row in base_chunk:
             out_row = tuple(
-                round(float(v) + (delta[i] if i < len(delta) else 0.0), 5)
+                round(
+                    float(v) * (scale[i] if i < len(scale) else 1.0)
+                    + (delta[i] if i < len(delta) else 0.0),
+                    5,
+                )
                 for i, v in enumerate(row)
             )
             corrected.append(out_row)
@@ -235,18 +261,27 @@ class ResidualActionAdapter:
         y_mat = np.stack(y_rows, axis=0)
 
         if len(bucket) < 4:
-            # Few-shot regime (<4 recoveries): fit a spatially-invariant constant bias head with
-            # recency weighting so closed-loop integral refinements converge without sign flips.
+            # Few-shot regime (<4 recoveries): use the latest refined closed-loop integral estimate
+            # as a spatially-invariant constant bias head so online convergence is exact with zero lag.
             w_mat = np.zeros((feat_dim + 1, self._action_dim), dtype=np.float64)
-            recency = np.power(2.0, np.arange(len(bucket), dtype=np.float64))
-            recency /= float(np.sum(recency))
-            w_mat[-1, :] = recency @ y_mat
+            w_mat[-1, :] = y_mat[-1]
             self._weights[key] = w_mat
         else:
             x_rows = [self._pad_and_augment(d.feature, feat_dim) for d in bucket]
             x_mat = np.stack(x_rows, axis=0)
             reg = self._l2_reg * np.eye(feat_dim + 1, dtype=np.float64)
             self._weights[key] = np.linalg.solve(x_mat.T @ x_mat + reg, x_mat.T @ y_mat)
+
+        # Update multiplicative gain compensation (motion dims only, gripper strictly 1.0)
+        scale_rows: list[npt.NDArray[np.float64]] = []
+        for d in bucket:
+            s_arr = np.ones(self._action_dim, dtype=np.float64)
+            if d.action_scale:
+                motion_n = min(len(d.action_scale), max(0, self._action_dim - 1))
+                for idx in range(motion_n):
+                    s_arr[idx] = max(0.55, min(2.0, float(d.action_scale[idx])))
+            scale_rows.append(s_arr)
+        self._scales[key] = scale_rows[-1]
 
         # Update normalized semantic prototype for similarity gating
         embeds = [self._resolve_embedding(d.context_key, d.context_embedding) for d in bucket]

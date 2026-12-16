@@ -27,6 +27,7 @@ class RecoveryOutcome:
 
     recovered: bool
     correction_delta: tuple[float, ...] | None = None
+    correction_scale: tuple[float, ...] | None = None
     feature: tuple[float, ...] = ()
     detail: str = ""
 
@@ -93,6 +94,7 @@ class DualSystemClosedLoopController:
         on_recovery: Callable[[ArbitrationDecision, int], RecoveryOutcome] | None = None,
         is_done: Callable[[], bool] | None = None,
         context_embedding: tuple[float, ...] = (),
+        mondrian_group: str | None = None,
     ) -> ClosedLoopEpisodeResult:
         """Run one sub-goal end-to-end with live conformal arbitration, recovery, and distillation."""
         remaining_steps = max(1, total_steps)
@@ -126,7 +128,7 @@ class DualSystemClosedLoopController:
                     return False
                 global_step = _offset + local_step
                 sig = measure_signal(global_step, safe_act, resp)
-                dec = self._arbitrator.step(sig)
+                dec = self._arbitrator.step(sig, group=mondrian_group)
                 decisions.append(dec)
                 if dec.should_interrupt:
                     _triggers.append(dec)
@@ -279,13 +281,16 @@ class DualSystemClosedLoopController:
                 )
 
             recoveries_succeeded += 1
-            if rec_outcome.correction_delta is not None:
+            if rec_outcome.correction_delta is not None or rec_outcome.correction_scale is not None:
+                delta_payload = rec_outcome.correction_delta or (0.0,) * 7
+                scale_payload = rec_outcome.correction_scale or ()
                 distill_resp = self._client.distill_recovery(
                     RecoveryDistillRequest(
                         context_key=instruction,
                         feature=rec_outcome.feature,
-                        action_delta=rec_outcome.correction_delta,
+                        action_delta=delta_payload,
                         context_embedding=context_embedding,
+                        action_scale=scale_payload,
                     )
                 )
                 if distill_resp is not None and distill_resp.get("ok"):
