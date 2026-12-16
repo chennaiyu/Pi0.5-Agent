@@ -9,15 +9,20 @@ from .env_adapter import (
 )
 from .metrics import (
     AggregatedMetrics,
+    DetectionMetrics,
     EpisodeRecord,
     JSONLResultLogger,
     aggregate_by_method,
+    compute_auroc,
+    compute_detection_metrics,
     render_calibration_plot,
+    render_detection_markdown_table,
     render_markdown_table,
 )
 
 __all__ = [
     "AggregatedMetrics",
+    "DetectionMetrics",
     "EmbodiedEnvAdapter",
     "EnvObservation",
     "EpisodeRecord",
@@ -26,6 +31,9 @@ __all__ = [
     "LiberoProEnvAdapter",
     "RoboCasaEnvAdapter",
     "aggregate_by_method",
+    "compute_auroc",
+    "compute_detection_metrics",
     "render_calibration_plot",
+    "render_detection_markdown_table",
     "render_markdown_table",
 ]

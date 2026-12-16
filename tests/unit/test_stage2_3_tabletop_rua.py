@@ -19,14 +19,23 @@ from pi05_agent_application import (
     NonconformitySignal,
     OpenAIMultimodalVLMToolPolicy,
     RecoveryAction,
+    STACConsistencyDetector,
     TabletopRecoveryContext,
     TabletopRecoveryToolRegistry,
     TabletopRUAAgent,
     normalize_tabletop_instruction,
 )
-from pi05_agent_benchmarks import LiberoEnvAdapter, LiberoProEnvAdapter
+from pi05_agent_benchmarks import (
+    EpisodeRecord,
+    LiberoEnvAdapter,
+    LiberoProEnvAdapter,
+    compute_auroc,
+    compute_detection_metrics,
+    render_detection_markdown_table,
+)
 from pi05_agent_runtime import (
     DualSystemClosedLoopController,
+    LeRobotVLAPolicyBackend,
     RecoveryOutcome,
     RemoteRuntimeClient,
     ResidualActionAdapter,
@@ -429,5 +438,120 @@ def test_dryrun_tabletop_rua_rescues_language_paraphrase_and_torque_cap() -> Non
         assert ours_lang.recovery_triggered is True
         assert ours_lang.tool_calls >= 2
         assert ours_lang.success is True
+
+        # Verify Placebo Retry & STAC+NaiveRetry fail persistent action_bias while logging detection metrics
+        placebo_bias = runner.run_single_episode(
+            env=env,
+            client=client,
+            arbitrator=ConformalArbitrator(alpha=0.10, mode="split", min_consecutive=1),
+            observer=observer,
+            method="1a_Placebo_Retry",
+            task_id=0,
+            init_state_idx=5,
+            ep_seq_idx=1,
+            perturbation="action_bias",
+            max_steps=18,
+            num_samples=2,
+            enable_distill=False,
+            detector_mode="placebo",
+            placebo_retry_interval=6,
+        )
+        assert placebo_bias.success is False
+        assert placebo_bias.recovery_triggered is True
+        assert placebo_bias.trigger_step is not None
+        assert placebo_bias.episode_horizon == 18
     finally:
         server.stop()
+
+
+def test_stac_detector_and_auroc_detection_metrics() -> None:
+    stac = STACConsistencyDetector(alpha=0.10, motion_dims=6, min_consecutive=1)
+    # Calibrate on consistent overlapping chunks
+    cal_eps = [[0.0, 0.01, 0.015, 0.02], [0.0, 0.012, 0.018, 0.01], [0.0, 0.008, 0.014, 0.022]]
+    q_stac = stac.calibrate_episodes(cal_eps)
+    assert stac.is_calibrated
+    assert 0.02 <= q_stac <= 0.03
+
+    chunk_a = [[0.1 * i, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0] for i in range(6)]
+    chunk_b_consistent = [[0.1 * (i + 2), 0.0, 0.0, 0.0, 0.0, 0.0, -1.0] for i in range(6)]
+    chunk_c_erratic = [[-0.5, 0.4, 0.3, 0.0, 0.0, 0.0, -1.0] for _ in range(6)]
+    assert stac.observe_chunk(0, chunk_a) == 0.0
+    s_ok = stac.observe_chunk(2, chunk_b_consistent)
+    assert s_ok < 1e-6
+    assert stac.step_check(s_ok) is False
+    s_bad = stac.observe_chunk(4, chunk_c_erratic)
+    assert s_bad > 0.5
+    assert stac.step_check(s_bad) is True
+
+    # AUROC + Balanced Accuracy + Timeliness verification
+    assert compute_auroc([0.9, 0.8], [0.2, 0.1]) == 1.0
+    assert compute_auroc([0.5, 0.5], [0.5, 0.5]) == 0.5
+    records = [
+        EpisodeRecord("m-nom-1", "libero", "Ours", "none", 0.1, True, 1.0, recovery_triggered=False, max_risk_score=0.4, trigger_step=None, episode_horizon=100),
+        EpisodeRecord("m-nom-2", "libero", "Ours", "none", 0.1, True, 1.0, recovery_triggered=False, max_risk_score=0.7, trigger_step=None, episode_horizon=100),
+        EpisodeRecord("m-flt-1", "libero", "Ours", "action_bias", 0.1, True, 1.0, recovery_triggered=True, max_risk_score=2.5, trigger_step=20, episode_horizon=100),
+        EpisodeRecord("m-flt-2", "libero", "Ours", "gain_drop", 0.1, True, 1.0, recovery_triggered=True, max_risk_score=3.1, trigger_step=30, episode_horizon=100),
+    ]
+    det = compute_detection_metrics(records)
+    assert len(det) == 1
+    assert det[0].auroc == 1.0
+    assert det[0].tpr == 1.0
+    assert det[0].fpr == 0.0
+    assert det[0].balanced_accuracy == 1.0
+    assert det[0].avg_trigger_step == 25.0
+    assert det[0].avg_timeliness == 0.25
+    md = render_detection_markdown_table(det)
+    assert "AUROC" in md and "1.0000" in md
+
+
+def test_lerobot_backend_pi05_detection_and_pre_post_processor_pipeline() -> None:
+    calls: list[str] = []
+
+    class _Feat:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self.shape = shape
+
+    class _Cfg:
+        def __init__(self) -> None:
+            self.n_action_steps = 10
+            self.input_features = {
+                "observation.images.image": _Feat((3, 224, 224)),
+                "observation.images.image2": _Feat((3, 224, 224)),
+                "observation.state": _Feat((8,)),
+            }
+            self.output_features = {"action": _Feat((7,))}
+
+    class _FakePi05Policy:
+        def __init__(self) -> None:
+            self.config = _Cfg()
+
+        def predict_action_chunk(self, batch: dict[str, Any]) -> np.ndarray:
+            assert batch.get("preprocessed") is True
+            calls.append("forward")
+            return np.full((1, 10, 7), 0.25, dtype=np.float32)
+
+    backend = LeRobotVLAPolicyBackend(
+        model_id="lerobot/pi05_libero_finetuned",
+        device="cpu",
+        policy_type="auto",
+        action_horizon=10,
+        policy_override=_FakePi05Policy(),
+    )
+    # Attach mock v0.4 pre/post-processors to verify full PI05 forward path
+    backend._preprocessor = lambda b: (calls.append("pre") or {**b, "preprocessed": True})
+    backend._postprocessor = lambda out: (calls.append("post") or (out * 2.0))
+    resp = backend.predict(
+        VLAActionRequest(
+            instruction="pick up the black bowl and place it on the plate",
+            proprioception=(0.1, 0.2, 0.8, 0.0, 0.0, 0.0, -1.0, 1.0),
+            num_samples=2,
+        )
+    )
+    assert resp.ok is True
+    assert calls == ["pre", "forward", "post", "pre", "forward", "post"]
+    assert abs(resp.action_chunk[0][0] - 0.5) < 1e-4
+
+    # Verify auto-detection distinguishes pi05 from pi0 (even without lerobot installed)
+    probe = LeRobotVLAPolicyBackend(model_id="lerobot/pi05_libero_finetuned", policy_type="auto")
+    with pytest.raises(ImportError, match="policy_type='pi05'"):
+        probe._resolve_policy_class()

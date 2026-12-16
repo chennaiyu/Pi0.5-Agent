@@ -12,6 +12,7 @@ from .conformal_arbitrator import (
     compute_3d_residual,
     compute_proprio_residual,
 )
+from .stac_detector import STACConsistencyDetector
 from .tabletop_rua import (
     DeterministicTabletopRUAPolicy,
     OpenAIMultimodalVLMToolPolicy,
@@ -37,6 +38,7 @@ __all__ = [
     "NonconformitySignal",
     "OpenAIMultimodalVLMToolPolicy",
     "RecoveryAction",
+    "STACConsistencyDetector",
     "TabletopRUAAgent",
     "TabletopRUAPolicy",
     "TabletopRUARunResult",

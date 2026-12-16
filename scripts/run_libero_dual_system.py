@@ -31,6 +31,7 @@ from pi05_agent_application.conformal_arbitrator import (
     RecoveryAction,
     compute_3d_residual,
 )
+from pi05_agent_application.stac_detector import STACConsistencyDetector
 from pi05_agent_application.tabletop_rua import (
     DeterministicTabletopRUAPolicy,
     OpenAIMultimodalVLMToolPolicy,
@@ -49,7 +50,9 @@ from pi05_agent_benchmarks.metrics import (
     EpisodeRecord,
     JSONLResultLogger,
     aggregate_by_method,
+    compute_detection_metrics,
     render_calibration_plot,
+    render_detection_markdown_table,
     render_markdown_table,
 )
 from pi05_agent_runtime.async_executor import AsyncChunkExecutor, PhysicsSafetyFilter
@@ -401,6 +404,7 @@ def _collect_one_cal_episode(
     list[tuple[float, float, float]],
     list[tuple[float, ...]],
     list[tuple[float, ...]],
+    list[float],
     bool,
 ]:
     client.reset_episode(clear_residual=True)
@@ -408,6 +412,9 @@ def _collect_one_cal_episode(
     raw_vis_var_res: list[tuple[float, float, float]] = []
     cal_cmds: list[tuple[float, ...]] = []
     cal_obs_deltas: list[tuple[float, ...]] = []
+    stac_scores: list[float] = []
+    stac_tracker = STACConsistencyDetector()
+    last_resp_id: list[int] = [-1]
     target_pose = obs.info.get("target_pose")
     target_tuple = (
         target_pose if isinstance(target_pose, tuple) and len(target_pose) == 3 else None
@@ -438,7 +445,7 @@ def _collect_one_cal_episode(
         cal_state["obs"] = new_obs
 
     def _cal_observe(
-        _step_i: int, _safe_act: tuple[float, ...], resp: VLAActionResponse
+        step_i: int, _safe_act: tuple[float, ...], resp: VLAActionResponse
     ) -> bool:
         cur_obs = cal_state["obs"]
         prev_ee = cal_state["prev_ee"]
@@ -451,6 +458,12 @@ def _collect_one_cal_episode(
         cal_obs_deltas.append(obs_delta)
         res_3d = _compute_res_3d(target_tuple, cur_ee)
         raw_vis_var_res.append((resp.visual_drift, resp.action_variance, res_3d))
+        if id(resp) != last_resp_id[0]:
+            last_resp_id[0] = id(resp)
+            s_val = stac_tracker.observe_chunk(step_i, resp.action_chunk)
+        else:
+            s_val = stac_scores[-1] if stac_scores else 0.0
+        stac_scores.append(s_val)
         return not env.is_success()
 
     executor = AsyncChunkExecutor(
@@ -464,7 +477,7 @@ def _collect_one_cal_episode(
         apply_action=_cal_apply,
         should_continue=_cal_observe,
     )
-    return raw_vis_var_res, cal_cmds, cal_obs_deltas, env.is_success()
+    return raw_vis_var_res, cal_cmds, cal_obs_deltas, stac_scores, env.is_success()
 
 
 def run_mondrian_calibration(
@@ -475,6 +488,7 @@ def run_mondrian_calibration(
     cal_init_states: int,
     max_steps: int,
     num_samples: int,
+    out_stac_episodes: list[list[float]] | None = None,
 ) -> tuple[
     dict[str, list[list[NonconformitySignal]]],
     ARXDynamicsObserver,
@@ -482,20 +496,23 @@ def run_mondrian_calibration(
     """Collect disjoint nominal rollouts on ``init_states[0..cal_init_states-1]`` per task.
 
     Strictly retains verified successful rollouts, fits a zero-magic-constant ``ARXDynamicsObserver``
-    on all nominal motion traces, and produces Mondrian-grouped ``NonconformitySignal`` sequences.
+    on all nominal motion traces, optionally collects nominal STAC temporal-action-consistency
+    scores into ``out_stac_episodes``, and produces Mondrian-grouped ``NonconformitySignal`` sequences.
     """
     raw_by_task: dict[str, list[tuple[list[tuple[float, float, float]], list[tuple[float, ...]], list[tuple[float, ...]]]]] = {}
     fallback_by_task: dict[str, list[tuple[list[tuple[float, float, float]], list[tuple[float, ...]], list[tuple[float, ...]]]]] = {}
 
     all_cmds: list[list[tuple[float, ...]]] = []
     all_obs_ds: list[list[tuple[float, ...]]] = []
+    all_stac: list[list[float]] = []
     fb_cmds: list[list[tuple[float, ...]]] = []
     fb_obs_ds: list[list[tuple[float, ...]]] = []
+    fb_stac: list[list[float]] = []
 
     for task_id in task_ids:
         g_key = f"task_{task_id}"
         for init_idx in range(cal_init_states):
-            vis_var_res, cmds, obs_ds, succeeded = _collect_one_cal_episode(
+            vis_var_res, cmds, obs_ds, stac_ep, succeeded = _collect_one_cal_episode(
                 env=env,
                 client=client,
                 task_id=task_id,
@@ -508,14 +525,21 @@ def run_mondrian_calibration(
             fallback_by_task.setdefault(g_key, []).append((vis_var_res, cmds, obs_ds))
             fb_cmds.append(cmds)
             fb_obs_ds.append(obs_ds)
+            fb_stac.append(stac_ep)
             if succeeded or isinstance(env, DryRunLiberoEnv):
                 raw_by_task.setdefault(g_key, []).append((vis_var_res, cmds, obs_ds))
                 all_cmds.append(cmds)
                 all_obs_ds.append(obs_ds)
+                all_stac.append(stac_ep)
 
     if len(all_cmds) < 5:
         raw_by_task = fallback_by_task
         all_cmds, all_obs_ds = fb_cmds, fb_obs_ds
+        all_stac = fb_stac
+
+    if out_stac_episodes is not None:
+        out_stac_episodes.clear()
+        out_stac_episodes.extend(all_stac)
 
     observer = ARXDynamicsObserver(
         lag_order=1 if isinstance(env, DryRunLiberoEnv) else 3,
@@ -566,6 +590,8 @@ def run_single_episode(
     record_frames: list[npt.NDArray[np.uint8]] | None = None,
     rua_policy: TabletopRUAPolicy | None = None,
     periodic_vlm_interval: int = 0,
+    detector_mode: str = "conformal",
+    placebo_retry_interval: int = 0,
 ) -> EpisodeRecord:
     """Execute one 100% physically honest closed-loop episode (ZERO perturbation off-switches)."""
     t0 = time.perf_counter()
@@ -595,6 +621,7 @@ def run_single_episode(
 
     # All persistent physical/hardware/language shifts are active from t=0 across Ep 1 -> Ep K.
     pert_start_step = 0
+    stac_tracker = STACConsistencyDetector(alpha=arbitrator.alpha)
     state: dict[str, object] = {
         "obs": obs,
         "prev_ee": obs.proprioception[:3],
@@ -605,6 +632,8 @@ def run_single_episode(
         "action_history": [],
         "obs_delta_history": [],
         "step_counter": 0,
+        "last_resp_id": -1,
+        "last_stac_score": 0.0,
     }
     target_pose = obs.info.get("target_pose")
     target_tuple = target_pose if isinstance(target_pose, tuple) and len(target_pose) == 3 else None
@@ -701,6 +730,21 @@ def run_single_episode(
         if hist:
             hist[-1] = _recover_nominal_command(safe_act, resp)
 
+        if detector_mode == "stac":
+            if id(resp) != int(state["last_resp_id"]):  # type: ignore[call-overload]
+                state["last_resp_id"] = id(resp)
+                stac_val = stac_tracker.observe_chunk(step_i, resp.action_chunk)
+                state["last_stac_score"] = stac_val
+            else:
+                stac_val = float(state["last_stac_score"])  # type: ignore[arg-type]
+            return NonconformitySignal(action_variance=stac_val)
+
+        if detector_mode == "placebo":
+            interval = placebo_retry_interval or max(5, max_steps // 3)
+            if step_i > 0 and (step_i % interval == 0):
+                return NonconformitySignal(residual_3d=100.0)
+            return NonconformitySignal()
+
         arx_score = observer.innovation_score(hist, obs_hist)
         res_3d = _compute_res_3d(target_tuple, cur_ee)
         act_var = resp.action_variance
@@ -741,6 +785,25 @@ def run_single_episode(
         state["attempt_index"] = attempt_i + 1
         assert isinstance(cur_obs, EnvObservation) and isinstance(cur_instr, str)
         assert isinstance(hist, list) and isinstance(obs_hist, list)
+
+        # Placebo Retry & STAC+NaiveRetry baselines: physical retry only (NO ARX, NO VLM-RUA!)
+        if detector_mode in {"placebo", "stac"}:
+            skill_name = (
+                "reapproach_pregrasp" if detector_mode == "placebo" else "backtrack_and_recenter"
+            )
+            new_obs, ok, detail = execute_tabletop_skill(
+                env=env, skill_name=skill_name, action_history=hist
+            )
+            if new_obs is not None:
+                state["obs"] = new_obs
+                state["prev_ee"] = new_obs.proprioception[:3]
+                if record_frames is not None:
+                    record_frames.append(new_obs.rgb.copy())
+            hist.clear()
+            obs_hist.clear()
+            stac_tracker.reset_episode()
+            client.reset_episode(clear_residual=False)
+            return RecoveryOutcome(recovered=ok, detail=f"{detector_mode}: {detail}")
 
         prev_bias = adapt_state.get("last_bias", (0.0, 0.0, 0.0))
         prev_scale = adapt_state.get("last_scale", (1.0, 1.0, 1.0))
@@ -895,6 +958,8 @@ def run_single_episode(
     env_succ = env.is_success()
     is_faulty = perturbation != "none"
     triggered = res.interruptions > 0
+    max_risk = round(max((d.score for d in res.decisions), default=0.0), 4)
+    first_trig_step = next((idx for idx, d in enumerate(res.decisions) if d.should_interrupt), None)
     return EpisodeRecord(
         episode_id=f"{method}-t{task_id}-ep{ep_seq_idx}-{perturbation}",
         benchmark=env.benchmark_name,
@@ -912,6 +977,9 @@ def run_single_episode(
         vlm_calls=int(state["vlm_calls"]),  # type: ignore[call-overload]
         latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
         attribution=res.last_attribution.value,
+        max_risk_score=max_risk,
+        trigger_step=first_trig_step,
+        episode_horizon=max_steps,
     )
 
 
@@ -991,14 +1059,29 @@ def main() -> int:
         ),
     )
     cli.add_argument(
+        "--include-placebo-baseline",
+        action="store_true",
+        help="Include Placebo Retry baseline (fixed-interval naive retry, no ARX/VLM).",
+    )
+    cli.add_argument(
         "--include-fixed-baseline",
         action="store_true",
-        help="Include uncalibrated 2_Fixed_Threshold_Heuristic baseline in the ablation table.",
+        help="Include uncalibrated 1b_Fixed_Threshold_Heuristic baseline in the ablation table.",
+    )
+    cli.add_argument(
+        "--include-stac-baseline",
+        action="store_true",
+        help="Include Sentinel/STAC temporal action consistency conformal detector + naive retry.",
     )
     cli.add_argument(
         "--include-always-vlm",
         action="store_true",
         help="Include Always_On_Periodic_VLM baseline for SR vs. VLM-Calls Pareto comparison.",
+    )
+    cli.add_argument(
+        "--all-paper-baselines",
+        action="store_true",
+        help="Enable Placebo Retry, Fixed Threshold, STAC Conformal, and Always-On Periodic VLM.",
     )
     cli.add_argument(
         "--always-vlm-interval",
@@ -1055,8 +1138,9 @@ def main() -> int:
             return 1
         print(f"Connected to VLA server: {health['model']}")
 
-        # Phase A: Disjoint Mondrian Calibration + Zero-Magic-Constant ARX Dynamics ID
+        # Phase A: Disjoint Mondrian Calibration + Zero-Magic-Constant ARX Dynamics ID + STAC Cal
         task_ids = list(range(args.tasks))
+        stac_cal_eps: list[list[float]] = []
         grouped_cal, observer = run_mondrian_calibration(
             env=env,
             client=client,
@@ -1064,6 +1148,7 @@ def main() -> int:
             cal_init_states=max(1, args.cal_init_states),
             max_steps=args.max_steps,
             num_samples=args.num_samples,
+            out_stac_episodes=stac_cal_eps,
         )
         pooled_cal = [ep for eps in grouped_cal.values() for ep in eps]
         min_consec = 1 if isinstance(env, DryRunLiberoEnv) else 3
@@ -1082,6 +1167,20 @@ def main() -> int:
         )
         q_global = arb_global.calibrate_episodes(pooled_cal)
 
+        # Baseline STAC: Split Conformal on Sentinel/STAC temporal action chunk consistency
+        arb_stac = ConformalArbitrator(
+            alpha=args.alpha,
+            mode="split",
+            aggregation="sum",
+            min_consecutive=min_consec,
+        )
+        stac_sig_eps = [
+            [NonconformitySignal(action_variance=s) for s in ep]
+            for ep in stac_cal_eps
+            if len(ep) > 0
+        ]
+        q_stac = arb_stac.calibrate_episodes(stac_sig_eps, min_episodes=min(3, len(stac_sig_eps))) if stac_sig_eps else 3.0
+
         # Ours: Mondrian Persistence-Aligned Bonferroni Conformal Arbitrator
         arb_mondrian = ConformalArbitrator(
             alpha=args.alpha,
@@ -1098,7 +1197,7 @@ def main() -> int:
             f"{len(pooled_cal)} verified nominal episodes across {len(grouped_cal)} tasks"
         )
         print(
-            f"Calibrated Global Sum (q={q_global:.4f}) & Mondrian Bonferroni "
+            f"Calibrated STAC (q={q_stac:.4f}), Global Sum (q={q_global:.4f}) & Mondrian Bonferroni "
             f"({len(arb_mondrian.mondrian_groups)} groups, alpha={args.alpha}, groups={list(group_qs.keys())[:5]})"
         )
 
@@ -1134,21 +1233,38 @@ def main() -> int:
             aggregation="sum",
             min_consecutive=min_consec,
         )
+        arb_placebo = ConformalArbitrator(
+            alpha=args.alpha,
+            mode="split",
+            aggregation="sum",
+            min_consecutive=1,
+        )
 
-        # (method_name, arb, use_distill, use_group, periodic_vlm_interval)
-        methods: list[tuple[str, ConformalArbitrator, bool, bool, int]] = [
-            ("1_Pure_VLA_OpenLoop", arb_mondrian, False, False, 0),
+        inc_placebo = args.include_placebo_baseline or args.all_paper_baselines
+        inc_fixed = args.include_fixed_baseline or args.all_paper_baselines
+        inc_stac = args.include_stac_baseline or args.all_paper_baselines
+        inc_always_vlm = args.include_always_vlm or args.all_paper_baselines
+
+        # (method_name, arb, use_distill, use_group, periodic_vlm_interval, detector_mode)
+        methods: list[tuple[str, ConformalArbitrator, bool, bool, int, str]] = [
+            ("1_Pure_VLA_OpenLoop", arb_mondrian, False, False, 0, "conformal"),
         ]
-        if args.include_fixed_baseline:
-            methods.append(("1b_Fixed_Threshold_Heuristic", arb_fixed, True, False, 0))
+        if inc_placebo:
+            methods.append(("1a_Placebo_Retry", arb_placebo, False, False, 0, "placebo"))
+        if inc_fixed:
+            methods.append(
+                ("1b_Fixed_Threshold_Heuristic", arb_fixed, True, False, 0, "conformal")
+            )
+        if inc_stac:
+            methods.append(("1c_STAC_Conformal_Retry", arb_stac, False, False, 0, "stac"))
         methods.extend(
             [
-                ("2_Global_Conformal_NoDistill", arb_global, False, False, 0),
-                ("3_Mondrian_Conformal_NoDistill", arb_mondrian, False, True, 0),
-                ("4_Ours_Mondrian_ARX_RUA", arb_mondrian, True, True, 0),
+                ("2_Global_Conformal_NoDistill", arb_global, False, False, 0, "conformal"),
+                ("3_Mondrian_Conformal_NoDistill", arb_mondrian, False, True, 0, "conformal"),
+                ("4_Ours_Mondrian_ARX_RUA", arb_mondrian, True, True, 0, "conformal"),
             ]
         )
-        if args.include_always_vlm:
+        if inc_always_vlm:
             methods.append(
                 (
                     "5_Always_On_Periodic_VLM",
@@ -1156,11 +1272,12 @@ def main() -> int:
                     True,
                     True,
                     max(5, args.always_vlm_interval),
+                    "conformal",
                 )
             )
         records: list[EpisodeRecord] = []
         ep_per_task = max(1, args.eval_episodes_per_task)
-        for method_name, arb, use_distill, use_group, periodic_k in methods:
+        for method_name, arb, use_distill, use_group, periodic_k, det_mode in methods:
             for task_id in task_ids:
                 for pert in perturbations:
                     shared_adapt: dict[str, object] = {}
@@ -1195,13 +1312,15 @@ def main() -> int:
                             record_frames=frames,
                             rua_policy=rua_policy,
                             periodic_vlm_interval=periodic_k,
+                            detector_mode=det_mode,
                         )
                         logger.append(rec)
                         records.append(rec)
                         print(
                             f"  [{method_name}] t={task_id} ep={ep_i + 1} pert={pert:18s} "
                             f"SR={int(rec.success)} steps={rec.steps:3d} "
-                            f"trig={int(rec.recovery_triggered)} tools={rec.tool_calls} "
+                            f"trig={int(rec.recovery_triggered)} t_det={rec.trigger_step!s:>4s} "
+                            f"maxS={rec.max_risk_score:5.2f} tools={rec.tool_calls} "
                             f"vlm={rec.vlm_calls} attr={rec.attribution}",
                             flush=True,
                         )
@@ -1217,6 +1336,13 @@ def main() -> int:
         table_path.write_text(table_md + "\n", encoding="utf-8")
         print("\n=== Honest Persistent-Perturbation Evaluation (Zero Cheat Switches) ===")
         print(table_md)
+
+        det_metrics = compute_detection_metrics(records)
+        det_table_md = render_detection_markdown_table(det_metrics)
+        det_table_path = out_dir / "libero_detection_table.md"
+        det_table_path.write_text(det_table_md + "\n", encoding="utf-8")
+        print("\n=== Runtime Failure Detection Benchmark (SAFE / FAIL-Detect / STAC Comparable) ===")
+        print(det_table_md)
 
         if ep_per_task >= 2:
             print("\n=== Multi-Episode Deployment Transfer (Ep 1 Adaptation -> Ep 2+ Zero-Interrupt) ===")
@@ -1239,8 +1365,9 @@ def main() -> int:
                         f"SR={sr_pct:5.1f}%, Triggered={trig_pct:5.1f}%"
                     )
 
-        print(f"\nSaved JSONL : {logger.path.resolve()}")
-        print(f"Saved Table : {table_path.resolve()}")
+        print(f"\nSaved JSONL          : {logger.path.resolve()}")
+        print(f"Saved Ablation Table : {table_path.resolve()}")
+        print(f"Saved Detection Table: {det_table_path.resolve()}")
     finally:
         env.close()
         if local_server is not None:

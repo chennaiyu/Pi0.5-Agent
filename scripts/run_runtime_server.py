@@ -48,7 +48,7 @@ def main() -> int:
     cli.add_argument(
         "--policy-type",
         type=str,
-        choices=["auto", "smolvla", "pi0", "act"],
+        choices=["auto", "smolvla", "pi05", "pi0", "act"],
         default="auto",
         help="LeRobot policy family (auto-detected from model-id by default).",
     )

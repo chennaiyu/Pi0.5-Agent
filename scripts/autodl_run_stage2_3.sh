@@ -3,13 +3,16 @@
 #
 # Modes (pass as first argument or STAGE=...):
 #   stage2           : LIBERO-Spatial full 10 tasks x 5 cal_init_states (n=50 Mondrian calibration)
-#                      + persistent action_bias, gain_drop, mujoco_torque_cap + Fixed Threshold baseline
+#                      + persistent action_bias, gain_drop, mujoco_torque_cap + all paper baselines
+#                      (Placebo Retry, Fixed Threshold, STAC Conformal, Global, Mondrian, Ours)
 #   stage3_libero10  : LIBERO-10 long-horizon benchmark with Tabletop VLM-RUA (optional local vLLM Qwen2.5-VL-7B)
+#   stage3_pi05      : Cross-backbone validation with frozen Pi0.5 (lerobot/pi05_libero_finetuned, ~10GB VRAM)
 #   stage3_liberopro : Official LIBERO-PRO persistent OOD benchmark (requires LIBERO_PRO_ROOT)
 #
 # Examples:
 #   bash scripts/autodl_run_stage2_3.sh stage2
 #   ENABLE_VLM=1 AUTO_SHUTDOWN=1 bash scripts/autodl_run_stage2_3.sh stage3_libero10
+#   MODEL_ID=lerobot/pi05_libero_finetuned POLICY_TYPE=pi05 bash scripts/autodl_run_stage2_3.sh stage3_pi05
 #   LIBERO_PRO_ROOT=/root/autodl-tmp/third_party/LIBERO-PRO PRO_PERT=lan ENABLE_VLM=1 \
 #       bash scripts/autodl_run_stage2_3.sh stage3_liberopro
 
@@ -18,8 +21,13 @@ set -euo pipefail
 STAGE="${1:-${STAGE:-stage2}}"
 DATA_DIR="${DATA_DIR:-/root/autodl-tmp}"
 ENV_NAME="${ENV_NAME:-base}"
-MODEL_ID="${MODEL_ID:-lerobot/smolvla_libero}"
-POLICY_TYPE="${POLICY_TYPE:-auto}"
+if [ "${STAGE}" = "stage3_pi05" ]; then
+  MODEL_ID="${MODEL_ID:-lerobot/pi05_libero_finetuned}"
+  POLICY_TYPE="${POLICY_TYPE:-pi05}"
+else
+  MODEL_ID="${MODEL_ID:-lerobot/smolvla_libero}"
+  POLICY_TYPE="${POLICY_TYPE:-auto}"
+fi
 VISUAL_ENCODER="${VISUAL_ENCODER:-spatial}"
 VLA_PORT="${VLA_PORT:-8090}"
 VLM_PORT="${VLM_PORT:-8095}"
@@ -139,7 +147,9 @@ case "${STAGE}" in
       --num-samples 2 \
       --alpha 0.10 \
       --perturbations "none,action_bias,gain_drop,mujoco_torque_cap" \
+      --include-placebo-baseline \
       --include-fixed-baseline \
+      --include-stac-baseline \
       --record-demo \
       "${RUA_ARGS[@]}" \
       --output-dir "${OUT_DIR}" \
@@ -157,9 +167,27 @@ case "${STAGE}" in
       --num-samples 2 \
       --alpha 0.10 \
       --perturbations "none,language_paraphrase,action_bias,mujoco_torque_cap" \
-      --include-fixed-baseline \
-      --include-always-vlm \
+      --all-paper-baselines \
       --always-vlm-interval 50 \
+      --record-demo \
+      "${RUA_ARGS[@]}" \
+      --output-dir "${OUT_DIR}" \
+      | tee "${OUT_DIR}/eval_stdout.log"
+    ;;
+  stage3_pi05)
+    python "${REPO_DIR}/scripts/run_libero_dual_system.py" \
+      --suite libero_spatial \
+      --server-url "http://127.0.0.1:${VLA_PORT}" \
+      --tasks 10 \
+      --cal-init-states 5 \
+      --test-init-start 5 \
+      --eval-episodes-per-task 2 \
+      --max-steps 220 \
+      --num-samples 2 \
+      --alpha 0.10 \
+      --perturbations "none,action_bias,gain_drop,mujoco_torque_cap" \
+      --include-placebo-baseline \
+      --include-stac-baseline \
       --record-demo \
       "${RUA_ARGS[@]}" \
       --output-dir "${OUT_DIR}" \
@@ -184,8 +212,7 @@ case "${STAGE}" in
       --num-samples 2 \
       --alpha 0.10 \
       --perturbations "none,language_paraphrase" \
-      --include-fixed-baseline \
-      --include-always-vlm \
+      --all-paper-baselines \
       --always-vlm-interval 50 \
       --record-demo \
       "${RUA_ARGS[@]}" \
@@ -193,7 +220,7 @@ case "${STAGE}" in
       | tee "${OUT_DIR}/eval_stdout.log"
     ;;
   *)
-    echo "Unknown STAGE='${STAGE}'. Use: stage2 | stage3_libero10 | stage3_liberopro"
+    echo "Unknown STAGE='${STAGE}'. Use: stage2 | stage3_libero10 | stage3_pi05 | stage3_liberopro"
     exit 1
     ;;
 esac

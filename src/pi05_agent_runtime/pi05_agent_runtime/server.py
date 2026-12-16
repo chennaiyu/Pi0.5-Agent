@@ -164,6 +164,8 @@ class LeRobotVLAPolicyBackend:
             action_dim=action_dim,
         )
         self._policy: Any = policy_override
+        self._preprocessor: Any = None
+        self._postprocessor: Any = None
         self._load_error: str = ""
         if eager_load and self._policy is None:
             self.load()
@@ -191,6 +193,7 @@ class LeRobotVLAPolicyBackend:
             policy.to(dev)
             self._policy = policy
             self._device = dev
+            self._init_pre_post_processors(policy, load_source, dev)
             self._sync_metadata_from_policy(policy, dev)
             self._load_error = ""
         except (ImportError, ModuleNotFoundError) as exc:
@@ -267,6 +270,8 @@ class LeRobotVLAPolicyBackend:
             low = self._model_id.lower()
             if "smolvla" in low:
                 kind = "smolvla"
+            elif "pi05" in low or "pi0.5" in low or "pi_05" in low:
+                kind = "pi05"
             elif "pi0" in low:
                 kind = "pi0"
             elif "act" in low:
@@ -279,6 +284,11 @@ class LeRobotVLAPolicyBackend:
             "smolvla": (
                 ("lerobot.policies.smolvla.modeling_smolvla", "SmolVLAPolicy"),
                 ("lerobot.common.policies.smolvla.modeling_smolvla", "SmolVLAPolicy"),
+            ),
+            "pi05": (
+                ("lerobot.policies.pi05.modeling_pi05", "PI05Policy"),
+                ("lerobot.policies.pi05", "PI05Policy"),
+                ("lerobot.common.policies.pi05.modeling_pi05", "PI05Policy"),
             ),
             "pi0": (
                 ("lerobot.policies.pi0.modeling_pi0", "PI0Policy"),
@@ -355,6 +365,32 @@ class LeRobotVLAPolicyBackend:
             return str(compat_dir)
         except (OSError, ValueError, TypeError):
             return str(local_dir)
+
+    def _init_pre_post_processors(self, policy: Any, load_source: str, device: str) -> None:
+        """Attach official LeRobot v0.4+ pre/post-processors (required by PI05Policy)."""
+        cfg = getattr(policy, "config", None)
+        if cfg is None:
+            return
+        try:
+            from lerobot.policies.factory import make_pre_post_processors
+        except ImportError:
+            return
+        try:
+            pre, post = make_pre_post_processors(
+                cfg,
+                pretrained_path=load_source,
+                preprocessor_overrides={"device_processor": {"device": str(device)}},
+            )
+            self._preprocessor = pre
+            self._postprocessor = post
+        except (TypeError, ValueError, OSError, RuntimeError, AttributeError):
+            try:
+                pre, post = make_pre_post_processors(cfg, load_source)
+                self._preprocessor = pre
+                self._postprocessor = post
+            except (TypeError, ValueError, OSError, RuntimeError, AttributeError):
+                self._preprocessor = None
+                self._postprocessor = None
 
     def _sync_metadata_from_policy(self, policy: Any, device: str) -> None:
         self._load_processor_normalization_stats(policy, device)
@@ -504,9 +540,14 @@ class LeRobotVLAPolicyBackend:
 
     def _forward_once(self, batch: dict[str, Any], torch_mod: Any) -> Any:
         def _call() -> Any:
+            proc_batch = self._preprocessor(batch) if self._preprocessor is not None else batch
             if hasattr(self._policy, "predict_action_chunk"):
-                return self._policy.predict_action_chunk(batch)
-            return self._policy.select_action(batch)
+                out = self._policy.predict_action_chunk(proc_batch)
+            else:
+                out = self._policy.select_action(proc_batch)
+            if self._postprocessor is not None:
+                out = self._postprocessor(out)
+            return out
 
         if torch_mod is not None:
             use_amp = self._device.startswith("cuda") and self._dtype in {

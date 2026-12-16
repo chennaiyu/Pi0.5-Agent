@@ -28,12 +28,17 @@ class EpisodeRecord:
     vlm_calls: int = 0
     latency_ms: float = 0.0
     attribution: str = "NONE"
+    max_risk_score: float = 0.0
+    trigger_step: int | None = None
+    episode_horizon: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> EpisodeRecord:
+        raw_trig_step = data.get("trigger_step")
+        trig_step = int(raw_trig_step) if raw_trig_step is not None else None
         return cls(
             episode_id=str(data["episode_id"]),
             benchmark=str(data["benchmark"]),
@@ -52,7 +57,25 @@ class EpisodeRecord:
             vlm_calls=int(data.get("vlm_calls", 0)),
             latency_ms=float(data.get("latency_ms", 0.0)),
             attribution=str(data.get("attribution", "NONE")),
+            max_risk_score=float(data.get("max_risk_score", 0.0)),
+            trigger_step=trig_step,
+            episode_horizon=int(data.get("episode_horizon", 0)),
         )
+
+
+@dataclass(frozen=True)
+class DetectionMetrics:
+    """SAFE / FAIL-Detect / Sentinel comparable runtime failure detection metrics."""
+
+    method: str
+    n_faulty: int
+    n_nominal: int
+    auroc: float
+    tpr: float
+    fpr: float
+    balanced_accuracy: float
+    avg_trigger_step: float
+    avg_timeliness: float
 
 
 @dataclass(frozen=True)
@@ -134,6 +157,91 @@ def aggregate_by_method(records: Sequence[EpisodeRecord]) -> list[AggregatedMetr
             )
         )
     return summaries
+
+
+def compute_auroc(
+    positive_scores: Sequence[float],
+    negative_scores: Sequence[float],
+) -> float:
+    """Compute exact Mann-Whitney U AUROC with tie handling (0.5 if either class is empty)."""
+    n_pos = len(positive_scores)
+    n_neg = len(negative_scores)
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    wins = 0.0
+    for pos in positive_scores:
+        for neg in negative_scores:
+            if pos > neg:
+                wins += 1.0
+            elif pos == neg:
+                wins += 0.5
+    return round(wins / float(n_pos * n_neg), 4)
+
+
+def compute_detection_metrics(
+    records: Sequence[EpisodeRecord],
+    *,
+    nominal_labels: frozenset[str] = frozenset({"none", "nominal", "clean"}),
+) -> list[DetectionMetrics]:
+    """Compute AUROC, TPR, FPR, Balanced Accuracy, and normalized Detection Timeliness per method."""
+    grouped: dict[str, list[EpisodeRecord]] = {}
+    for rec in records:
+        grouped.setdefault(rec.method, []).append(rec)
+
+    out: list[DetectionMetrics] = []
+    for method, items in grouped.items():
+        nominal = [r for r in items if r.perturbation.lower() in nominal_labels]
+        faulty = [r for r in items if r.perturbation.lower() not in nominal_labels]
+        n_nom = len(nominal)
+        n_flt = len(faulty)
+
+        auroc = compute_auroc(
+            [r.max_risk_score for r in faulty],
+            [r.max_risk_score for r in nominal],
+        )
+        tpr = sum(1 for r in faulty if r.recovery_triggered) / n_flt if n_flt > 0 else 0.0
+        fpr = sum(1 for r in nominal if r.recovery_triggered) / n_nom if n_nom > 0 else 0.0
+        bal_acc = 0.5 * (tpr + (1.0 - fpr))
+
+        detected_steps: list[int] = []
+        timeliness_vals: list[float] = []
+        for r in faulty:
+            if r.recovery_triggered and r.trigger_step is not None:
+                detected_steps.append(r.trigger_step)
+                denom = max(1, r.episode_horizon or r.steps)
+                timeliness_vals.append(min(1.0, max(0.0, r.trigger_step / float(denom))))
+
+        avg_step = sum(detected_steps) / len(detected_steps) if detected_steps else 0.0
+        avg_time = sum(timeliness_vals) / len(timeliness_vals) if timeliness_vals else 1.0
+        out.append(
+            DetectionMetrics(
+                method=method,
+                n_faulty=n_flt,
+                n_nominal=n_nom,
+                auroc=round(auroc, 4),
+                tpr=round(tpr, 4),
+                fpr=round(fpr, 4),
+                balanced_accuracy=round(bal_acc, 4),
+                avg_trigger_step=round(avg_step, 2),
+                avg_timeliness=round(avg_time, 4),
+            )
+        )
+    return out
+
+
+def render_detection_markdown_table(metrics: Sequence[DetectionMetrics]) -> str:
+    """Format runtime failure detection benchmark table (comparable to SAFE / FAIL-Detect / STAC)."""
+    lines = [
+        "| Method | N (Fault/Nom) | AUROC | TPR (%) | Nominal FPR (%) | Bal. Acc (%) | Avg Trig Step | Timeliness (lower=earlier) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for m in metrics:
+        lines.append(
+            f"| {m.method} | {m.n_faulty}/{m.n_nominal} | {m.auroc:.4f} | "
+            f"{m.tpr * 100:.1f} | {m.fpr * 100:.1f} | {m.balanced_accuracy * 100:.1f} | "
+            f"{m.avg_trigger_step:.1f} | {m.avg_timeliness:.3f} |"
+        )
+    return "\n".join(lines)
 
 
 def render_markdown_table(metrics: Sequence[AggregatedMetrics]) -> str:
