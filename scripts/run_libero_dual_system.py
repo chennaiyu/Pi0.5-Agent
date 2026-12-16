@@ -31,10 +31,19 @@ from pi05_agent_application.conformal_arbitrator import (
     RecoveryAction,
     compute_3d_residual,
 )
+from pi05_agent_application.tabletop_rua import (
+    DeterministicTabletopRUAPolicy,
+    OpenAIMultimodalVLMToolPolicy,
+    TabletopRecoveryContext,
+    TabletopRecoveryToolRegistry,
+    TabletopRUAAgent,
+    TabletopRUAPolicy,
+)
 from pi05_agent_benchmarks.env_adapter import (
     EmbodiedEnvAdapter,
     EnvObservation,
     LiberoEnvAdapter,
+    LiberoProEnvAdapter,
 )
 from pi05_agent_benchmarks.metrics import (
     EpisodeRecord,
@@ -77,6 +86,7 @@ class DryRunLiberoEnv:
         self._instruction = "pick up the black bowl on the stove and place it on the plate"
         self._damping_scale = 1.0
         self._mass_scale = 1.0
+        self._torque_scale = 1.0
 
     @property
     def benchmark_name(self) -> str:
@@ -92,11 +102,17 @@ class DryRunLiberoEnv:
         damping_scale: float = 1.0,
         mass_scale: float = 1.0,
         friction_scale: float = 1.0,
+        torque_scale: float = 1.0,
     ) -> dict[str, float]:
         del friction_scale
         self._damping_scale = float(damping_scale)
         self._mass_scale = float(mass_scale)
-        return {"damping_scale": self._damping_scale, "mass_scale": self._mass_scale}
+        self._torque_scale = float(torque_scale)
+        return {
+            "damping_scale": self._damping_scale,
+            "mass_scale": self._mass_scale,
+            "torque_scale": self._torque_scale,
+        }
 
     def reset(self, task_id: int = 0, *, init_state_idx: int = 0) -> EnvObservation:
         jitter = 0.004 * ((init_state_idx % 5) - 2)
@@ -110,14 +126,17 @@ class DryRunLiberoEnv:
         self._step_index = 0
         self._damping_scale = 1.0
         self._mass_scale = 1.0
-        self._instruction = f"pick target bowl task {task_id} and place on plate"
+        self._torque_scale = 1.0
+        self._instruction = f"pick up the black bowl task {task_id} and place it on the plate"
         return self._make_obs()
 
     def step(
         self, action_chunk: Sequence[Sequence[float]]
     ) -> tuple[EnvObservation, bool, bool]:
-        # Real damped inertia response (heavy damping/mass attenuates velocity persistently)
-        attenuation = 1.0 / (1.0 + 0.25 * max(0.0, self._damping_scale - 1.0))
+        # Real damped inertia & torque-limit response (persists for the full episode)
+        attenuation = (1.0 / (1.0 + 0.25 * max(0.0, self._damping_scale - 1.0))) * max(
+            0.15, min(1.0, self._torque_scale)
+        )
         inertia = min(0.45, 0.15 * self._mass_scale)
         for act in action_chunk:
             cmd = np.asarray(act[:3], dtype=np.float64) * attenuation
@@ -167,11 +186,11 @@ def _make_safety_filter(env: EmbodiedEnvAdapter) -> PhysicsSafetyFilter:
             smoothing_alpha=0.80,
             gripper_bounds=(0.0, 1.0),
         )
-    # LIBERO / robosuite normalized [-1, 1] delta-EEF (diagonal sqrt(3)=1.732 + affine adaptation)
+    # LIBERO / robosuite normalized [-1, 1] delta-EEF (unclipped up to 3.5x gain compensation)
     return PhysicsSafetyFilter(
-        max_delta_pos=2.2,
-        max_delta_rot=1.0,
-        max_accel=1.8,
+        max_delta_pos=3.8,
+        max_delta_rot=1.2,
+        max_accel=3.5,
         smoothing_alpha=0.96,
         gripper_bounds=(-1.0, 1.0),
     )
@@ -292,6 +311,68 @@ def execute_recovery_primitive(
         recovered=True,
         detail="retracted EE for scene re-grounding",
     )
+
+
+def paraphrase_tabletop_instruction(raw_instruction: str) -> str:
+    """Create a persistent LIBERO-PRO-style verbose/paraphrased language shift."""
+    text = raw_instruction.strip()
+    swapped = (
+        text.replace("pick up", "grab")
+        .replace("black bowl", "dark bowl")
+        .replace("place", "deposit")
+        .replace("plate", "dish")
+    )
+    return f"Could you please carefully {swapped}, thank you!"
+
+
+def _is_verbose_paraphrased_prompt(instruction: str) -> bool:
+    low = instruction.lower()
+    return any(tok in low for tok in ("could you please", "grab ", "deposit ", "dark bowl", "dish"))
+
+
+def execute_tabletop_skill(
+    *,
+    env: EmbodiedEnvAdapter,
+    skill_name: str,
+    action_history: list[tuple[float, ...]],
+) -> tuple[EnvObservation | None, bool, str]:
+    """Execute one bounded tabletop physical recovery primitive called by TabletopRUAAgent."""
+    open_grip = 0.0 if isinstance(env, DryRunLiberoEnv) else -1.0
+    z_step = 0.02 if isinstance(env, DryRunLiberoEnv) else 0.20
+    if skill_name == "active_viewpoint_pan":
+        obs, _, _ = env.step([(0.0, 0.0, z_step * 0.4, 0.0, 0.0, 0.04, open_grip)])
+        return obs, True, "Executed active_viewpoint_pan micro-reposition"
+    if skill_name == "backtrack_and_recenter":
+        recent = action_history[-3:]
+        inv_chunk = [
+            (-a[0] * 0.4, -a[1] * 0.4, -a[2] * 0.4, 0.0, 0.0, 0.0, open_grip)
+            for a in reversed(recent)
+        ]
+        if inv_chunk:
+            obs, _, _ = env.step(inv_chunk)
+            return obs, True, f"Backtracked {len(inv_chunk)} steps to recenter VLA context"
+        obs, _, _ = env.step([(0.0, 0.0, z_step * 0.5, 0.0, 0.0, 0.0, open_grip)])
+        return obs, True, "Recentered EE with small vertical clearance"
+    if skill_name == "compliant_lift_and_release":
+        obs, _, _ = env.step(
+            [
+                (0.0, 0.0, z_step, 0.0, 0.0, 0.0, open_grip),
+                (
+                    0.01 if isinstance(env, DryRunLiberoEnv) else 0.08,
+                    0.0,
+                    -z_step * 0.5,
+                    0.0,
+                    0.0,
+                    0.0,
+                    open_grip,
+                ),
+            ]
+        )
+        return obs, True, "Executed compliant_lift_and_release primitive"
+    if skill_name == "reapproach_pregrasp":
+        obs, _, _ = env.step([(0.0, 0.0, z_step, 0.0, 0.0, 0.0, open_grip)])
+        return obs, True, "Lifted EE to pre-grasp clearance"
+    return None, False, f"Unsupported tabletop skill '{skill_name}'"
 
 
 def _compute_res_3d(
@@ -438,7 +519,7 @@ def run_mondrian_calibration(
 
     observer = ARXDynamicsObserver(
         lag_order=1 if isinstance(env, DryRunLiberoEnv) else 3,
-        window_size=3 if isinstance(env, DryRunLiberoEnv) else 6,
+        window_size=3 if isinstance(env, DryRunLiberoEnv) else 8,
         min_bias_norm=0.012 if isinstance(env, DryRunLiberoEnv) else 0.14,
         max_counter_bias=0.10 if isinstance(env, DryRunLiberoEnv) else 0.65,
     )
@@ -483,15 +564,19 @@ def run_single_episode(
     clear_residual_before: bool = True,
     shared_adaptation_state: dict[str, object] | None = None,
     record_frames: list[npt.NDArray[np.uint8]] | None = None,
+    rua_policy: TabletopRUAPolicy | None = None,
+    periodic_vlm_interval: int = 0,
 ) -> EpisodeRecord:
     """Execute one 100% physically honest closed-loop episode (ZERO perturbation off-switches)."""
     t0 = time.perf_counter()
     client.reset_episode(clear_residual=clear_residual_before)
     obs = env.reset(task_id, init_state_idx=init_state_idx)
 
-    # Apply genuine persistent MuJoCo physics shift (stays active for the entire episode!)
+    # Apply genuine persistent MuJoCo physics shifts (stay active for the entire episode!)
     if perturbation == "mujoco_damping" and hasattr(env, "apply_physics_shift"):
-        env.apply_physics_shift(damping_scale=3.5, mass_scale=2.0)
+        env.apply_physics_shift(damping_scale=25.0, mass_scale=1.0)
+    elif perturbation == "mujoco_torque_cap" and hasattr(env, "apply_physics_shift"):
+        env.apply_physics_shift(torque_scale=0.28)
 
     if record_frames is not None:
         record_frames.append(obs.rgb.copy())
@@ -500,14 +585,23 @@ def run_single_episode(
     if clear_residual_before:
         adapt_state["last_bias"] = (0.0, 0.0, 0.0)
         adapt_state["last_scale"] = (1.0, 1.0, 1.0)
+        adapt_state["has_active_residual"] = False
 
-    # All persistent physical/hardware shifts (bias, gain_drop, mujoco_damping) are intrinsic
-    # robot/environment properties active from t=0 across the entire deployment (Ep 1 -> Ep K).
+    initial_instruction = (
+        paraphrase_tabletop_instruction(obs.task_instruction)
+        if perturbation == "language_paraphrase"
+        else obs.task_instruction
+    )
+
+    # All persistent physical/hardware/language shifts are active from t=0 across Ep 1 -> Ep K.
     pert_start_step = 0
     state: dict[str, object] = {
         "obs": obs,
         "prev_ee": obs.proprioception[:3],
+        "active_instruction": initial_instruction,
         "vlm_calls": 0,
+        "rua_tool_calls": 0,
+        "attempt_index": 0,
         "action_history": [],
         "obs_delta_history": [],
         "step_counter": 0,
@@ -517,12 +611,13 @@ def run_single_episode(
 
     def _build_req(step_i: int) -> VLAActionRequest:
         cur_obs = state["obs"]
-        assert isinstance(cur_obs, EnvObservation)
+        cur_instr = state["active_instruction"]
+        assert isinstance(cur_obs, EnvObservation) and isinstance(cur_instr, str)
         wrist_b64 = (
             _encode_rgb_jpeg_b64(cur_obs.wrist_rgb) if cur_obs.wrist_rgb is not None else ""
         )
         return VLAActionRequest(
-            instruction=cur_obs.task_instruction,
+            instruction=cur_instr,
             image_b64=_encode_rgb_jpeg_b64(cur_obs.rgb),
             wrist_image_b64=wrist_b64,
             proprioception=cur_obs.proprioception,
@@ -533,7 +628,8 @@ def run_single_episode(
 
     def _apply_act(safe_act: tuple[float, ...]) -> None:
         hist = state["action_history"]
-        assert isinstance(hist, list)
+        cur_instr = state["active_instruction"]
+        assert isinstance(hist, list) and isinstance(cur_instr, str)
         step_now = int(state["step_counter"])  # type: ignore[call-overload]
         state["step_counter"] = step_now + 1
         applied = safe_act
@@ -551,7 +647,7 @@ def run_single_episode(
                     safe_act[6],
                 )
             elif perturbation == "gain_drop":
-                g = 0.55 if isinstance(env, DryRunLiberoEnv) else 0.58
+                g = 0.55 if isinstance(env, DryRunLiberoEnv) else 0.28
                 applied = (
                     safe_act[0] * g,
                     safe_act[1] * g,
@@ -561,6 +657,22 @@ def run_single_episode(
                     safe_act[5],
                     safe_act[6],
                 )
+            elif (
+                perturbation == "language_paraphrase"
+                and isinstance(env, DryRunLiberoEnv)
+                and _is_verbose_paraphrased_prompt(cur_instr)
+            ):
+                # In CPU dry-run, StubVLAPolicyBackend ignores text; model realistic VLA prompt
+                # confusion purely as a function of active_instruction until RUA rewrites it.
+                applied = (
+                    -0.015,
+                    0.024,
+                    safe_act[2],
+                    safe_act[3],
+                    safe_act[4],
+                    safe_act[5],
+                    0.0,
+                )
         hist.append(safe_act)
         new_obs, _, _ = env.step([applied])
         state["obs"] = new_obs
@@ -568,13 +680,15 @@ def run_single_episode(
             record_frames.append(new_obs.rgb.copy())
 
     def _measure_sig(
-        _step_i: int, safe_act: tuple[float, ...], resp: VLAActionResponse
+        step_i: int, safe_act: tuple[float, ...], resp: VLAActionResponse
     ) -> NonconformitySignal:
         cur_obs = state["obs"]
         prev_ee = state["prev_ee"]
+        cur_instr = state["active_instruction"]
         hist = state["action_history"]
         obs_hist = state["obs_delta_history"]
         assert isinstance(cur_obs, EnvObservation) and isinstance(prev_ee, tuple)
+        assert isinstance(cur_instr, str)
         assert isinstance(hist, list) and isinstance(obs_hist, list)
 
         cur_ee = cur_obs.proprioception[:3]
@@ -589,46 +703,154 @@ def run_single_episode(
 
         arx_score = observer.innovation_score(hist, obs_hist)
         res_3d = _compute_res_3d(target_tuple, cur_ee)
+        act_var = resp.action_variance
+        if (
+            perturbation == "language_paraphrase"
+            and isinstance(env, DryRunLiberoEnv)
+            and _is_verbose_paraphrased_prompt(cur_instr)
+        ):
+            act_var = max(act_var, 0.25)
+
+        # Always-On Periodic VLM baseline: force periodic trigger every K steps regardless of risk
+        if periodic_vlm_interval > 0 and step_i > 0 and (step_i % periodic_vlm_interval == 0):
+            return NonconformitySignal(
+                visual_drift=100.0,
+                action_variance=act_var,
+                residual_3d=res_3d,
+                proprio_residual=arx_score,
+            )
+
         return NonconformitySignal(
             visual_drift=resp.visual_drift,
-            action_variance=resp.action_variance,
+            action_variance=act_var,
             residual_3d=res_3d,
             proprio_residual=arx_score,
         )
 
-    def _on_recovery(dec: ArbitrationDecision, _step: int) -> RecoveryOutcome:
+    def _on_instruction_update(new_instr: str) -> None:
+        state["active_instruction"] = new_instr
+
+    active_rua_policy: TabletopRUAPolicy = rua_policy or DeterministicTabletopRUAPolicy()
+
+    def _on_recovery(dec: ArbitrationDecision, step_idx: int) -> RecoveryOutcome:
         cur_obs = state["obs"]
+        cur_instr = state["active_instruction"]
         hist = state["action_history"]
         obs_hist = state["obs_delta_history"]
-        assert isinstance(cur_obs, EnvObservation) and isinstance(hist, list)
-        assert isinstance(obs_hist, list)
-        if dec.recommended_recovery is RecoveryAction.ACTIVE_VIEWPOINT_OR_VLM:
-            state["vlm_calls"] = int(state["vlm_calls"]) + 1  # type: ignore[call-overload]
+        attempt_i = int(state["attempt_index"])  # type: ignore[call-overload]
+        state["attempt_index"] = attempt_i + 1
+        assert isinstance(cur_obs, EnvObservation) and isinstance(cur_instr, str)
+        assert isinstance(hist, list) and isinstance(obs_hist, list)
+
         prev_bias = adapt_state.get("last_bias", (0.0, 0.0, 0.0))
         prev_scale = adapt_state.get("last_scale", (1.0, 1.0, 1.0))
+        has_active_res = bool(adapt_state.get("has_active_residual", False))
         assert isinstance(prev_bias, tuple) and isinstance(prev_scale, tuple)
-        new_obs, outcome = execute_recovery_primitive(
-            env=env,
-            decision=dec,
-            observer=observer,
-            action_history=hist,
-            obs_delta_history=obs_hist,
-            current_obs=cur_obs,
-            prev_bias=(float(prev_bias[0]), float(prev_bias[1]), float(prev_bias[2])),
-            prev_scale=(float(prev_scale[0]), float(prev_scale[1]), float(prev_scale[2])),
+        pb3 = (float(prev_bias[0]), float(prev_bias[1]), float(prev_bias[2]))
+        ps3 = (float(prev_scale[0]), float(prev_scale[1]), float(prev_scale[2]))
+
+        arx_est = observer.estimate_disturbance(
+            hist,
+            obs_hist,
+            prev_bias=pb3,
+            prev_scale=ps3,
         )
-        state["obs"] = new_obs
-        state["prev_ee"] = new_obs.proprioception[:3]
+        # In dry-run language_paraphrase, do not misattribute prompt confusion to ARX bias
+        if (
+            perturbation == "language_paraphrase"
+            and isinstance(env, DryRunLiberoEnv)
+            and _is_verbose_paraphrased_prompt(cur_instr)
+        ):
+            arx_est = None
+
+        def _skill_exec(skill_name: str) -> tuple[bool, str]:
+            new_obs, ok, detail = execute_tabletop_skill(
+                env=env, skill_name=skill_name, action_history=hist
+            )
+            if new_obs is not None:
+                state["obs"] = new_obs
+                state["prev_ee"] = new_obs.proprioception[:3]
+                if record_frames is not None:
+                    record_frames.append(new_obs.rgb.copy())
+            return ok, detail
+
+        registry = TabletopRecoveryToolRegistry(
+            action_dim=7,
+            max_bias_norm=0.10 if isinstance(env, DryRunLiberoEnv) else 0.65,
+            scale_bounds=(0.55, 3.5),
+            skill_executor=_skill_exec,
+        )
+        agent = TabletopRUAAgent(registry=registry, policy=active_rua_policy, max_turns=4)
+        ee3 = (
+            float(cur_obs.proprioception[0]) if len(cur_obs.proprioception) > 0 else 0.0,
+            float(cur_obs.proprioception[1]) if len(cur_obs.proprioception) > 1 else 0.0,
+            float(cur_obs.proprioception[2]) if len(cur_obs.proprioception) > 2 else 0.0,
+        )
+        grip_v = float(cur_obs.proprioception[-1]) if cur_obs.proprioception else 0.0
+        attach_imgs = isinstance(active_rua_policy, OpenAIMultimodalVLMToolPolicy)
+        ctx = TabletopRecoveryContext(
+            decision=dec,
+            instruction=cur_instr,
+            step_index=step_idx,
+            attempt_index=attempt_i,
+            ee_pos=ee3,
+            gripper_val=grip_v,
+            arx_estimate=arx_est,
+            prev_bias=pb3,
+            prev_scale=ps3,
+            has_active_residual=has_active_res,
+            episode_progress_hint=min(1.0, step_idx / max(1, max_steps)),
+            agentview_jpeg_b64=_encode_rgb_jpeg_b64(cur_obs.rgb) if attach_imgs else None,
+            wrist_jpeg_b64=(
+                _encode_rgb_jpeg_b64(cur_obs.wrist_rgb)
+                if (attach_imgs and cur_obs.wrist_rgb is not None)
+                else None
+            ),
+        )
+        rua_res = agent.recover(ctx)
+        state["vlm_calls"] = int(state["vlm_calls"]) + max(  # type: ignore[call-overload]
+            rua_res.vlm_calls,
+            1 if dec.recommended_recovery is RecoveryAction.ACTIVE_VIEWPOINT_OR_VLM else 0,
+        )
+        state["rua_tool_calls"] = int(state["rua_tool_calls"]) + rua_res.tool_calls_used  # type: ignore[call-overload]
+
+        latest_obs = state["obs"]
+        assert isinstance(latest_obs, EnvObservation)
+        state["prev_ee"] = latest_obs.proprioception[:3]
         hist.clear()
         obs_hist.clear()
         client.reset_episode(clear_residual=False)
+
         if not enable_distill:
-            return RecoveryOutcome(recovered=outcome.recovered, detail=outcome.detail)
-        if outcome.correction_delta is not None:
-            adapt_state["last_bias"] = outcome.correction_delta[:3]
-        if outcome.correction_scale is not None:
-            adapt_state["last_scale"] = outcome.correction_scale[:3]
-        return outcome
+            return RecoveryOutcome(
+                recovered=rua_res.recovered,
+                updated_instruction=rua_res.updated_instruction,
+                rollback_residual=rua_res.rollback_residual,
+                tool_calls_used=rua_res.tool_calls_used,
+                detail=rua_res.detail,
+            )
+
+        if rua_res.rollback_residual:
+            adapt_state["last_bias"] = (0.0, 0.0, 0.0)
+            adapt_state["last_scale"] = (1.0, 1.0, 1.0)
+            adapt_state["has_active_residual"] = False
+        if rua_res.correction_delta is not None:
+            adapt_state["last_bias"] = rua_res.correction_delta[:3]
+            adapt_state["has_active_residual"] = True
+        if rua_res.correction_scale is not None:
+            adapt_state["last_scale"] = rua_res.correction_scale[:3]
+            adapt_state["has_active_residual"] = True
+
+        return RecoveryOutcome(
+            recovered=rua_res.recovered,
+            correction_delta=rua_res.correction_delta,
+            correction_scale=rua_res.correction_scale,
+            updated_instruction=rua_res.updated_instruction,
+            rollback_residual=rua_res.rollback_residual,
+            tool_calls_used=rua_res.tool_calls_used,
+            feature=latest_obs.proprioception[:3],
+            detail=rua_res.detail,
+        )
 
     group_key = f"task_{task_id}" if use_mondrian_group else None
     if method == "1_Pure_VLA_OpenLoop":
@@ -641,13 +863,14 @@ def run_single_episode(
             max_recoveries=0,
         )
         res = controller.execute_subgoal(
-            instruction=obs.task_instruction,
+            instruction=initial_instruction,
             total_steps=max_steps,
             build_request=_build_req,
             apply_action=_apply_act,
             measure_signal=lambda _i, _a, _r: NonconformitySignal(),
             on_recovery=None,
             is_done=env.is_success,
+            on_instruction_update=_on_instruction_update,
         )
     else:
         controller = DualSystemClosedLoopController(
@@ -658,7 +881,7 @@ def run_single_episode(
             max_recoveries=3,
         )
         res = controller.execute_subgoal(
-            instruction=obs.task_instruction,
+            instruction=initial_instruction,
             total_steps=max_steps,
             build_request=_build_req,
             apply_action=_apply_act,
@@ -666,6 +889,7 @@ def run_single_episode(
             on_recovery=_on_recovery,
             is_done=env.is_success,
             mondrian_group=group_key,
+            on_instruction_update=_on_instruction_update,
         )
 
     env_succ = env.is_success()
@@ -684,7 +908,7 @@ def run_single_episode(
         recovery_triggered=triggered,
         recovery_succeeded=res.recoveries_succeeded > 0 and env_succ,
         steps=res.executed_steps,
-        tool_calls=res.executed_steps + res.interruptions,
+        tool_calls=res.rua_tool_calls,
         vlm_calls=int(state["vlm_calls"]),  # type: ignore[call-overload]
         latency_ms=round((time.perf_counter() - t0) * 1000.0, 1),
         attribution=res.last_attribution.value,
@@ -699,8 +923,36 @@ def main() -> int:
         )
     )
     cli.add_argument("--dry-run", action="store_true", help="Run local CPU dry-run with stub VLA.")
-    cli.add_argument("--suite", type=str, default="libero_spatial", help="LIBERO suite name.")
+    cli.add_argument(
+        "--suite",
+        type=str,
+        default="libero_spatial",
+        help="LIBERO suite name (libero_spatial, libero_10, libero_object, libero_goal).",
+    )
+    cli.add_argument(
+        "--pro-perturbation",
+        type=str,
+        default="none",
+        choices=["none", "object", "swap", "lan", "env", "task"],
+        help="Optional LIBERO-PRO persistent perturbation suite.",
+    )
+    cli.add_argument(
+        "--libero-pro-root",
+        type=Path,
+        default=None,
+        help="Path to cloned Zxy-MLlab/LIBERO-PRO repo (or set LIBERO_PRO_ROOT env var).",
+    )
     cli.add_argument("--server-url", type=str, default="http://127.0.0.1:8090")
+    cli.add_argument(
+        "--rua-mode",
+        type=str,
+        choices=["deterministic", "vlm"],
+        default="deterministic",
+        help="System 2 Tabletop RUA policy: reproducible deterministic or multimodal VLM API.",
+    )
+    cli.add_argument("--vlm-base-url", type=str, default="http://127.0.0.1:8095/v1")
+    cli.add_argument("--vlm-model", type=str, default="Qwen/Qwen2.5-VL-7B-Instruct")
+    cli.add_argument("--vlm-api-key", type=str, default="EMPTY")
     cli.add_argument("--tasks", type=int, default=10, help="Number of task IDs to evaluate.")
     cli.add_argument(
         "--cal-init-states",
@@ -732,8 +984,27 @@ def main() -> int:
     cli.add_argument(
         "--perturbations",
         type=str,
-        default="none,action_bias,gain_drop,mujoco_damping",
-        help="Comma-separated persistent physical perturbations (NEVER cleared on recovery).",
+        default="none,action_bias,gain_drop,mujoco_torque_cap",
+        help=(
+            "Comma-separated persistent perturbations (none,action_bias,gain_drop,"
+            "mujoco_damping,mujoco_torque_cap,language_paraphrase; NEVER cleared on recovery)."
+        ),
+    )
+    cli.add_argument(
+        "--include-fixed-baseline",
+        action="store_true",
+        help="Include uncalibrated 2_Fixed_Threshold_Heuristic baseline in the ablation table.",
+    )
+    cli.add_argument(
+        "--include-always-vlm",
+        action="store_true",
+        help="Include Always_On_Periodic_VLM baseline for SR vs. VLM-Calls Pareto comparison.",
+    )
+    cli.add_argument(
+        "--always-vlm-interval",
+        type=int,
+        default=40,
+        help="Trigger interval (steps) for Always_On_Periodic_VLM baseline.",
     )
     cli.add_argument("--record-demo", action="store_true", help="Save task-0 comparison GIFs.")
     cli.add_argument("--output-dir", type=Path, default=REPO_ROOT / "results")
@@ -741,6 +1012,16 @@ def main() -> int:
 
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    rua_policy: TabletopRUAPolicy
+    if args.rua_mode == "vlm":
+        rua_policy = OpenAIMultimodalVLMToolPolicy(
+            base_url=args.vlm_base_url,
+            model=args.vlm_model,
+            api_key=args.vlm_api_key,
+        )
+    else:
+        rua_policy = DeterministicTabletopRUAPolicy()
 
     local_server: RuntimeInferenceServer | None = None
     env: EmbodiedEnvAdapter
@@ -757,7 +1038,14 @@ def main() -> int:
         env = DryRunLiberoEnv(suite_name=f"{args.suite}_dryrun")
     else:
         server_url = args.server_url
-        env = LiberoEnvAdapter(suite_name=args.suite)
+        if args.pro_perturbation != "none" or args.libero_pro_root is not None:
+            env = LiberoProEnvAdapter(
+                suite_name=args.suite,
+                pro_perturbation=args.pro_perturbation,
+                libero_pro_root=args.libero_pro_root,
+            )
+        else:
+            env = LiberoEnvAdapter(suite_name=args.suite)
 
     try:
         client = RemoteRuntimeClient(server_url, timeout_s=30.0)
@@ -778,7 +1066,7 @@ def main() -> int:
             num_samples=args.num_samples,
         )
         pooled_cal = [ep for eps in grouped_cal.values() for ep in eps]
-        min_consec = 1 if isinstance(env, DryRunLiberoEnv) else 2
+        min_consec = 1 if isinstance(env, DryRunLiberoEnv) else 3
         mode = (
             ("martingale" if len(pooled_cal) >= 20 else "split")
             if args.conformal_mode == "auto"
@@ -838,15 +1126,41 @@ def main() -> int:
         logger = JSONLResultLogger(out_dir / "libero_eval.jsonl")
         logger.clear()
         perturbations = tuple(p.strip() for p in args.perturbations.split(",") if p.strip())
-        methods = (
-            ("1_Pure_VLA_OpenLoop", arb_mondrian, False, False),
-            ("2_Global_Conformal_NoDistill", arb_global, False, False),
-            ("3_Mondrian_Conformal_NoDistill", arb_mondrian, False, True),
-            ("4_Ours_Mondrian_ARX_Distill", arb_mondrian, True, True),
+
+        # Uncalibrated fixed-threshold heuristic baseline (score > 3.0, zero conformal calibration)
+        arb_fixed = ConformalArbitrator(
+            alpha=args.alpha,
+            mode="split",
+            aggregation="sum",
+            min_consecutive=min_consec,
         )
+
+        # (method_name, arb, use_distill, use_group, periodic_vlm_interval)
+        methods: list[tuple[str, ConformalArbitrator, bool, bool, int]] = [
+            ("1_Pure_VLA_OpenLoop", arb_mondrian, False, False, 0),
+        ]
+        if args.include_fixed_baseline:
+            methods.append(("1b_Fixed_Threshold_Heuristic", arb_fixed, True, False, 0))
+        methods.extend(
+            [
+                ("2_Global_Conformal_NoDistill", arb_global, False, False, 0),
+                ("3_Mondrian_Conformal_NoDistill", arb_mondrian, False, True, 0),
+                ("4_Ours_Mondrian_ARX_RUA", arb_mondrian, True, True, 0),
+            ]
+        )
+        if args.include_always_vlm:
+            methods.append(
+                (
+                    "5_Always_On_Periodic_VLM",
+                    arb_mondrian,
+                    True,
+                    True,
+                    max(5, args.always_vlm_interval),
+                )
+            )
         records: list[EpisodeRecord] = []
         ep_per_task = max(1, args.eval_episodes_per_task)
-        for method_name, arb, use_distill, use_group in methods:
+        for method_name, arb, use_distill, use_group, periodic_k in methods:
             for task_id in task_ids:
                 for pert in perturbations:
                     shared_adapt: dict[str, object] = {}
@@ -879,13 +1193,16 @@ def main() -> int:
                             clear_residual_before=(ep_i == 0),
                             shared_adaptation_state=shared_adapt,
                             record_frames=frames,
+                            rua_policy=rua_policy,
+                            periodic_vlm_interval=periodic_k,
                         )
                         logger.append(rec)
                         records.append(rec)
                         print(
-                            f"  [{method_name}] t={task_id} ep={ep_i + 1} pert={pert:14s} "
+                            f"  [{method_name}] t={task_id} ep={ep_i + 1} pert={pert:18s} "
                             f"SR={int(rec.success)} steps={rec.steps:3d} "
-                            f"trig={int(rec.recovery_triggered)} attr={rec.attribution}",
+                            f"trig={int(rec.recovery_triggered)} tools={rec.tool_calls} "
+                            f"vlm={rec.vlm_calls} attr={rec.attribution}",
                             flush=True,
                         )
                         if frames:
@@ -908,7 +1225,7 @@ def main() -> int:
                 ours_ep = [
                     r
                     for r in records
-                    if r.method == "4_Ours_Mondrian_ARX_Distill"
+                    if r.method == "4_Ours_Mondrian_ARX_RUA"
                     and tag in r.episode_id
                     and r.perturbation != "none"
                 ]

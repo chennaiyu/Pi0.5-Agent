@@ -279,7 +279,7 @@ class ResidualActionAdapter:
             if d.action_scale:
                 motion_n = min(len(d.action_scale), max(0, self._action_dim - 1))
                 for idx in range(motion_n):
-                    s_arr[idx] = max(0.55, min(2.0, float(d.action_scale[idx])))
+                    s_arr[idx] = max(0.55, min(3.5, float(d.action_scale[idx])))
             scale_rows.append(s_arr)
         self._scales[key] = scale_rows[-1]
 

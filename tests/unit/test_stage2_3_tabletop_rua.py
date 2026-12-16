@@ -1,0 +1,433 @@
+from __future__ import annotations
+
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from pi05_agent_application import (
+    ArbitrationDecision,
+    ConformalArbitrator,
+    DeterministicTabletopRUAPolicy,
+    DisturbanceEstimate,
+    FailureAttribution,
+    NonconformitySignal,
+    OpenAIMultimodalVLMToolPolicy,
+    RecoveryAction,
+    TabletopRecoveryContext,
+    TabletopRecoveryToolRegistry,
+    TabletopRUAAgent,
+    normalize_tabletop_instruction,
+)
+from pi05_agent_benchmarks import LiberoEnvAdapter, LiberoProEnvAdapter
+from pi05_agent_runtime import (
+    DualSystemClosedLoopController,
+    RecoveryOutcome,
+    RemoteRuntimeClient,
+    ResidualActionAdapter,
+    RuntimeInferenceServer,
+    StubVLAPolicyBackend,
+    VLAActionRequest,
+)
+
+
+def _dummy_decision(
+    attribution: FailureAttribution = FailureAttribution.CONTACT_OR_PROPRIO_FAULT,
+    recovery: RecoveryAction = RecoveryAction.COMPLIANT_RELEASE_AND_REGRASP,
+) -> ArbitrationDecision:
+    return ArbitrationDecision(
+        should_interrupt=True,
+        score=2.4,
+        threshold=1.0,
+        p_value=0.02,
+        martingale_wealth=12.0,
+        attribution=attribution,
+        recommended_recovery=recovery,
+        normalized_components=(0.1, 0.2, 0.3, 2.4),
+    )
+
+
+def test_normalize_tabletop_instruction_handles_paraphrase_and_long_horizon_clauses() -> None:
+    paraphrased = "Could you please carefully grab the dark bowl and deposit it on the dish, thank you!"
+    assert normalize_tabletop_instruction(paraphrased) == "pick up the black bowl and place it on the plate"
+
+    compound = "pick up the mug and put it in the microwave, then close the microwave door"
+    assert normalize_tabletop_instruction(compound, clause_index=0) == "pick up the mug and put it in the microwave"
+    assert normalize_tabletop_instruction(compound, clause_index=1) == "close the microwave door"
+
+
+def test_tabletop_rua_deterministic_distill_rollback_and_rewrite_skills() -> None:
+    executed_skills: list[str] = []
+
+    def _skill_exec(name: str) -> tuple[bool, str]:
+        executed_skills.append(name)
+        return True, f"ran {name}"
+
+    registry = TabletopRecoveryToolRegistry(
+        action_dim=7, max_bias_norm=0.5, scale_bounds=(0.55, 3.5), skill_executor=_skill_exec
+    )
+    agent = TabletopRUAAgent(registry=registry, policy=DeterministicTabletopRUAPolicy())
+
+    # Case 1: ARX bias fault -> inspect + distill_dynamics_adapter (clamped to max_bias_norm)
+    ctx_bias = TabletopRecoveryContext(
+        decision=_dummy_decision(),
+        instruction="pick up the black bowl and place it on the plate",
+        step_index=30,
+        attempt_index=0,
+        ee_pos=(0.1, 0.0, 0.8),
+        gripper_val=-1.0,
+        arx_estimate=DisturbanceEstimate(
+            kind="bias",
+            counter_bias=(0.8, 0.0, 0.0),
+            counter_scale=(1.0, 1.0, 1.0),
+            explained_ratio=0.91,
+            innovation_score=4.5,
+        ),
+    )
+    res_bias = agent.recover(ctx_bias)
+    assert res_bias.recovered is True
+    assert res_bias.tool_calls_used == 2
+    assert res_bias.correction_delta is not None
+    assert abs(res_bias.correction_delta[0] - 0.5) < 1e-4  # norm clamped cleanly
+    assert res_bias.rollback_residual is False
+
+    # Case 2: Active residual failed on attempt >= 1 with no ARX explanation + verbose prompt
+    ctx_rb = TabletopRecoveryContext(
+        decision=_dummy_decision(
+            attribution=FailureAttribution.TRAJECTORY_INSTABILITY,
+            recovery=RecoveryAction.BACKTRACK_AND_RESET_VLA,
+        ),
+        instruction="Could you please carefully grab the dark bowl and deposit it on the dish, thank you!",
+        step_index=60,
+        attempt_index=1,
+        ee_pos=(0.12, -0.04, 0.82),
+        gripper_val=-1.0,
+        arx_estimate=None,
+        has_active_residual=True,
+    )
+    res_rb = agent.recover(ctx_rb)
+    assert res_rb.recovered is True
+    assert res_rb.rollback_residual is True
+    assert res_rb.updated_instruction == "pick up the black bowl and place it on the plate"
+    assert executed_skills == ["backtrack_and_recenter"]
+    assert res_rb.tool_calls_used >= 3
+
+
+def test_openai_multimodal_vlm_tool_policy_roundtrip_and_offline_fallback() -> None:
+    captured_requests: list[dict[str, Any]] = []
+
+    class _MockVLMHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return None
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured_requests.append(req_body)
+            turn = len(captured_requests)
+            if turn == 1:
+                reply = {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "inspect_failure_state",
+                                            "arguments": "{}",
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            elif turn == 2:
+                reply = {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "rewrite_vla_instruction",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "new_instruction": "close the microwave door",
+                                                    "reason": "bowl already placed; switch to final clause",
+                                                }
+                                            ),
+                                        },
+                                    },
+                                    {
+                                        "id": "call_3",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "execute_recovery_skill",
+                                            "arguments": json.dumps(
+                                                {"skill_name": "reapproach_pregrasp"}
+                                            ),
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ]
+                }
+            else:
+                reply = {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Subgoal rewritten and pregrasp clearance executed.",
+                            }
+                        }
+                    ]
+                }
+            encoded = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockVLMHandler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        policy = OpenAIMultimodalVLMToolPolicy(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            model="Qwen/Qwen2.5-VL-7B-Instruct",
+            timeout_sec=5.0,
+        )
+        skills_ran: list[str] = []
+        registry = TabletopRecoveryToolRegistry(
+            skill_executor=lambda s: (skills_ran.append(s) is None, f"ok:{s}")
+        )
+        agent = TabletopRUAAgent(registry=registry, policy=policy, max_turns=4)
+        ctx = TabletopRecoveryContext(
+            decision=_dummy_decision(
+                attribution=FailureAttribution.TOPOLOGY_OR_3D_MISMATCH,
+                recovery=RecoveryAction.INVALIDATE_MEMORY_AND_REPLAN,
+            ),
+            instruction="put the mug in the microwave, then close the microwave door",
+            step_index=85,
+            attempt_index=0,
+            ee_pos=(0.2, 0.1, 0.85),
+            gripper_val=-1.0,
+            agentview_jpeg_b64="AAAA",
+            wrist_jpeg_b64="BBBB",
+        )
+        res = agent.recover(ctx)
+        assert res.recovered is True
+        assert res.fallback_used is False
+        assert res.vlm_calls == 3
+        assert res.tool_calls_used == 3
+        assert res.updated_instruction == "close the microwave door"
+        assert skills_ran == ["reapproach_pregrasp"]
+
+        # Verify dual-camera image_url blocks & all 5 OpenAI tool schemas were transmitted
+        first_req = captured_requests[0]
+        assert len(first_req["tools"]) == 5
+        user_blocks = first_req["messages"][1]["content"]
+        img_urls = [b["image_url"]["url"] for b in user_blocks if b.get("type") == "image_url"]
+        assert img_urls == [
+            "data:image/jpeg;base64,AAAA",
+            "data:image/jpeg;base64,BBBB",
+        ]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Offline fallback when VLM server is down
+    offline_policy = OpenAIMultimodalVLMToolPolicy(
+        base_url="http://127.0.0.1:1/v1", timeout_sec=0.5
+    )
+    offline_agent = TabletopRUAAgent(policy=offline_policy, max_turns=4)
+    fb_res = offline_agent.recover(ctx)
+    assert fb_res.recovered is True
+    assert fb_res.fallback_used is True
+    assert fb_res.vlm_calls == 0
+
+
+def test_closed_loop_live_instruction_update_and_explicit_rua_rollback() -> None:
+    server = RuntimeInferenceServer(
+        host="127.0.0.1",
+        port=0,
+        backend=StubVLAPolicyBackend(action_horizon=4, base_noise_std=0.0),
+        residual_adapter=ResidualActionAdapter(action_dim=7, max_delta_norm=0.5, ramp_samples=1),
+    )
+    url = server.start_background()
+    try:
+        client = RemoteRuntimeClient(url, timeout_s=3.0)
+        arb = ConformalArbitrator(alpha=0.10, mode="split", min_consecutive=1)
+        arb.calibrate([NonconformitySignal(visual_drift=0.01) for _ in range(10)])
+        controller = DualSystemClosedLoopController(
+            client=client, arbitrator=arb, max_recoveries=2
+        )
+
+        seen_instructions: list[str] = []
+        active_box = ["Could you please grab the dark bowl"]
+        step_box = [0]
+
+        def _build_req(_i: int) -> VLAActionRequest:
+            seen_instructions.append(active_box[0])
+            return VLAActionRequest(instruction=active_box[0], proprioception=(0.0, 0.0, 0.8))
+
+        def _measure(step_i: int, _act: tuple[float, ...], _resp: object) -> NonconformitySignal:
+            step_box[0] = step_i
+            if active_box[0].startswith("Could you") and step_i == 1:
+                return NonconformitySignal(visual_drift=5.0)
+            return NonconformitySignal(visual_drift=0.01)
+
+        def _on_rec(_dec: ArbitrationDecision, _step: int) -> RecoveryOutcome:
+            return RecoveryOutcome(
+                recovered=True,
+                updated_instruction="pick up the black bowl",
+                rollback_residual=True,
+                tool_calls_used=3,
+                detail="rewrote prompt and rolled back residual",
+            )
+
+        res = controller.execute_subgoal(
+            instruction=active_box[0],
+            total_steps=6,
+            build_request=_build_req,
+            apply_action=lambda _a: None,
+            measure_signal=_measure,
+            on_recovery=_on_rec,
+            on_instruction_update=lambda s: active_box.__setitem__(0, s),
+        )
+        assert res.success is True
+        assert res.rolled_back is True
+        assert res.final_instruction == "pick up the black bowl"
+        assert res.rua_tool_calls == 3
+        assert "pick up the black bowl" in seen_instructions
+    finally:
+        server.stop()
+
+
+def test_libero_torque_cap_and_pro_adapter_validation(tmp_path: Path) -> None:
+    # Verify real MuJoCo actuator_forcerange scaling logic on a mock sim.model
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.dof_damping = np.ones(9, dtype=np.float64)
+            self.body_mass = np.ones(6, dtype=np.float64)
+            self.geom_friction = np.ones((4, 3), dtype=np.float64)
+            self.actuator_forcerange = np.tile(np.array([-80.0, 80.0]), (9, 1))
+            self.actuator_forcelimited = np.zeros(9, dtype=np.int32)
+
+    class _FakeSim:
+        def __init__(self) -> None:
+            self.model = _FakeModel()
+            self.forwarded = False
+
+        def forward(self) -> None:
+            self.forwarded = True
+
+    class _FakeEnv:
+        def __init__(self) -> None:
+            self.sim = _FakeSim()
+
+    adapter = LiberoEnvAdapter(suite_name="libero_10")
+    fake_env = _FakeEnv()
+    adapter._env = fake_env
+    out = adapter.apply_physics_shift(torque_scale=0.25)
+    assert out["torque_scale"] == 0.25
+    assert fake_env.sim.forwarded is True
+    assert np.allclose(fake_env.sim.model.actuator_forcerange[:7], [-20.0, 20.0])
+    assert np.allclose(fake_env.sim.model.actuator_forcerange[7:], [-80.0, 80.0])
+    assert np.all(fake_env.sim.model.actuator_forcelimited[:7] == 1)
+
+    with pytest.raises(ValueError, match="pro_perturbation"):
+        LiberoProEnvAdapter(pro_perturbation="invalid_suite")
+
+    pro = LiberoProEnvAdapter(
+        suite_name="libero_spatial",
+        pro_perturbation="lan",
+        libero_pro_root=tmp_path / "missing_pro",
+    )
+    assert pro.benchmark_name == "libero_pro_lan"
+    assert pro.resolve_bddl_root() is None
+    with pytest.raises(RuntimeError, match="LIBERO_PRO_ROOT"):
+        pro.reset(0)
+
+
+def test_dryrun_tabletop_rua_rescues_language_paraphrase_and_torque_cap() -> None:
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import run_libero_dual_system as runner
+
+    server = RuntimeInferenceServer(
+        host="127.0.0.1",
+        port=0,
+        backend=StubVLAPolicyBackend(action_horizon=8, base_noise_std=0.002),
+        residual_adapter=ResidualActionAdapter(action_dim=7, max_delta_norm=0.12, ramp_samples=1),
+    )
+    url = server.start_background()
+    try:
+        client = RemoteRuntimeClient(url, timeout_s=5.0)
+        env = runner.DryRunLiberoEnv()
+        grouped_cal, observer = runner.run_mondrian_calibration(
+            env=env,
+            client=client,
+            task_ids=[0, 1],
+            cal_init_states=3,
+            max_steps=16,
+            num_samples=2,
+        )
+        arb = ConformalArbitrator(
+            alpha=0.10, mode="split", aggregation="bonferroni", min_consecutive=1
+        )
+        arb.calibrate_mondrian_episodes(grouped_cal, min_group_episodes=3)
+
+        pure_lang = runner.run_single_episode(
+            env=env,
+            client=client,
+            arbitrator=arb,
+            observer=observer,
+            method="1_Pure_VLA_OpenLoop",
+            task_id=0,
+            init_state_idx=5,
+            ep_seq_idx=1,
+            perturbation="language_paraphrase",
+            max_steps=20,
+            num_samples=2,
+            enable_distill=False,
+        )
+        ours_lang = runner.run_single_episode(
+            env=env,
+            client=client,
+            arbitrator=arb,
+            observer=observer,
+            method="4_Ours_Mondrian_ARX_RUA",
+            task_id=0,
+            init_state_idx=5,
+            ep_seq_idx=1,
+            perturbation="language_paraphrase",
+            max_steps=20,
+            num_samples=2,
+            enable_distill=True,
+        )
+        assert pure_lang.success is False
+        assert ours_lang.recovery_triggered is True
+        assert ours_lang.tool_calls >= 2
+        assert ours_lang.success is True
+    finally:
+        server.stop()

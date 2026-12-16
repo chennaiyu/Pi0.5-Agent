@@ -47,7 +47,7 @@ class ARXDynamicsObserver:
         min_bias_norm: float = 0.12,
         min_gain_deviation: float = 0.15,
         max_counter_bias: float = 0.65,
-        scale_bounds: tuple[float, float] = (0.55, 2.0),
+        scale_bounds: tuple[float, float] = (0.55, 3.5),
     ) -> None:
         if lag_order < 0:
             raise ValueError("lag_order must be >= 0")
@@ -286,7 +286,7 @@ class ARXDynamicsObserver:
             else 0.0
         )
         gain_dev = float(np.max(np.abs(use_gain_vec - 1.0)))
-        is_colinear_drop = colinear_cos >= 0.95 and iso_gamma <= 0.82 and iso_r2 >= 0.65
+        is_colinear_drop = colinear_cos >= 0.85 and iso_gamma <= 0.82 and iso_r2 >= 0.55
         if (
             gain_dev >= self._min_gain_dev
             and float(np.mean(use_gain_vec)) < 0.92

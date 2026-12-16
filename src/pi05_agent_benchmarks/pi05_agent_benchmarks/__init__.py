@@ -4,6 +4,7 @@ from .env_adapter import (
     EmbodiedEnvAdapter,
     EnvObservation,
     LiberoEnvAdapter,
+    LiberoProEnvAdapter,
     RoboCasaEnvAdapter,
 )
 from .metrics import (
@@ -22,6 +23,7 @@ __all__ = [
     "EpisodeRecord",
     "JSONLResultLogger",
     "LiberoEnvAdapter",
+    "LiberoProEnvAdapter",
     "RoboCasaEnvAdapter",
     "aggregate_by_method",
     "render_calibration_plot",

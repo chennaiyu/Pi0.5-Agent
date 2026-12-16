@@ -23,11 +23,14 @@ from .protocol import (
 
 @dataclass(frozen=True)
 class RecoveryOutcome:
-    """Result returned by System 2 (RUA) after handling a conformal interruption."""
+    """Result returned by System 2 (Tabletop VLM-RUA) after handling a conformal interruption."""
 
     recovered: bool
     correction_delta: tuple[float, ...] | None = None
     correction_scale: tuple[float, ...] | None = None
+    updated_instruction: str | None = None
+    rollback_residual: bool = False
+    tool_calls_used: int = 0
     feature: tuple[float, ...] = ()
     detail: str = ""
 
@@ -46,6 +49,8 @@ class ClosedLoopEpisodeResult:
     last_attribution: FailureAttribution
     last_recovery: RecoveryAction
     decisions: tuple[ArbitrationDecision, ...]
+    final_instruction: str = ""
+    rua_tool_calls: int = 0
 
 
 class DualSystemClosedLoopController:
@@ -95,8 +100,9 @@ class DualSystemClosedLoopController:
         is_done: Callable[[], bool] | None = None,
         context_embedding: tuple[float, ...] = (),
         mondrian_group: str | None = None,
+        on_instruction_update: Callable[[str], None] | None = None,
     ) -> ClosedLoopEpisodeResult:
-        """Run one sub-goal end-to-end with live conformal arbitration, recovery, and distillation."""
+        """Run one sub-goal end-to-end with live conformal arbitration, RUA recovery, and distillation."""
         remaining_steps = max(1, total_steps)
         executed_total = 0
         interruptions = 0
@@ -104,6 +110,8 @@ class DualSystemClosedLoopController:
         distilled_count = 0
         rolled_back = False
         total_stall_ms = 0.0
+        rua_tool_calls = 0
+        active_instruction = instruction
         decisions: list[ArbitrationDecision] = []
         last_attr = FailureAttribution.NONE
         last_rec = RecoveryAction.CONTINUE_SYSTEM1
@@ -157,7 +165,7 @@ class DualSystemClosedLoopController:
                 if report.max_residual_beta > 0.0:
                     self._client.report_residual_feedback(
                         ResidualFeedbackRequest(
-                            context_key=instruction,
+                            context_key=active_instruction,
                             improved=True,
                             context_embedding=context_embedding,
                         )
@@ -173,6 +181,8 @@ class DualSystemClosedLoopController:
                     last_attribution=last_attr,
                     last_recovery=last_rec,
                     decisions=tuple(decisions),
+                    final_instruction=active_instruction,
+                    rua_tool_calls=rua_tool_calls,
                 )
 
             # Conformal interrupt occurred!
@@ -187,7 +197,7 @@ class DualSystemClosedLoopController:
                 if report.max_residual_beta > 0.0:
                     self._client.report_residual_feedback(
                         ResidualFeedbackRequest(
-                            context_key=instruction,
+                            context_key=active_instruction,
                             improved=False,
                             context_embedding=context_embedding,
                         )
@@ -204,6 +214,8 @@ class DualSystemClosedLoopController:
                     last_attribution=last_attr,
                     last_recovery=last_rec,
                     decisions=tuple(decisions),
+                    final_instruction=active_instruction,
+                    rua_tool_calls=rua_tool_calls,
                 )
 
             if attempt >= self._max_recoveries:
@@ -237,7 +249,7 @@ class DualSystemClosedLoopController:
                 if not done_ok and report.max_residual_beta > 0.0:
                     self._client.report_residual_feedback(
                         ResidualFeedbackRequest(
-                            context_key=instruction,
+                            context_key=active_instruction,
                             improved=False,
                             context_embedding=context_embedding,
                         )
@@ -254,14 +266,34 @@ class DualSystemClosedLoopController:
                     last_attribution=last_attr,
                     last_recovery=last_rec,
                     decisions=tuple(decisions),
+                    final_instruction=active_instruction,
+                    rua_tool_calls=rua_tool_calls,
                 )
 
             rec_outcome = on_recovery(dec, executed_total)
+            rua_tool_calls += max(0, rec_outcome.tool_calls_used)
+            if rec_outcome.rollback_residual:
+                self._client.report_residual_feedback(
+                    ResidualFeedbackRequest(
+                        context_key=active_instruction,
+                        improved=False,
+                        context_embedding=context_embedding,
+                    )
+                )
+                rolled_back = True
+
+            if rec_outcome.updated_instruction:
+                cleaned = rec_outcome.updated_instruction.strip()
+                if cleaned:
+                    active_instruction = cleaned
+                    if on_instruction_update is not None:
+                        on_instruction_update(active_instruction)
+
             if not rec_outcome.recovered:
-                if report.max_residual_beta > 0.0:
+                if report.max_residual_beta > 0.0 and not rec_outcome.rollback_residual:
                     self._client.report_residual_feedback(
                         ResidualFeedbackRequest(
-                            context_key=instruction,
+                            context_key=active_instruction,
                             improved=False,
                             context_embedding=context_embedding,
                         )
@@ -278,6 +310,8 @@ class DualSystemClosedLoopController:
                     last_attribution=last_attr,
                     last_recovery=last_rec,
                     decisions=tuple(decisions),
+                    final_instruction=active_instruction,
+                    rua_tool_calls=rua_tool_calls,
                 )
 
             recoveries_succeeded += 1
@@ -286,7 +320,7 @@ class DualSystemClosedLoopController:
                 scale_payload = rec_outcome.correction_scale or ()
                 distill_resp = self._client.distill_recovery(
                     RecoveryDistillRequest(
-                        context_key=instruction,
+                        context_key=active_instruction,
                         feature=rec_outcome.feature,
                         action_delta=delta_payload,
                         context_embedding=context_embedding,
@@ -310,4 +344,6 @@ class DualSystemClosedLoopController:
             last_attribution=last_attr,
             last_recovery=last_rec,
             decisions=tuple(decisions),
+            final_instruction=active_instruction,
+            rua_tool_calls=rua_tool_calls,
         )
