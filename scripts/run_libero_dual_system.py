@@ -143,10 +143,89 @@ def apply_visual_perturbation(
     if not active or perturbation == "none":
         return rgb
     if perturbation == "lighting_shift":
-        darkened = np.clip(rgb.astype(np.float32) * 0.35 + 15.0, 0, 255).astype(np.uint8)
-        darkened[: darkened.shape[0] // 2, : darkened.shape[1] // 2] = [25, 25, 25]
+        # Heavy glare/dimming + partial camera occlusion band (simulating LIBERO-Pro visual shift)
+        darkened = np.clip(rgb.astype(np.float32) * 0.20 + 10.0, 0, 255).astype(np.uint8)
+        h, w = darkened.shape[:2]
+        darkened[h // 4 : (3 * h) // 4, w // 6 : (5 * w) // 6] = [20, 20, 20]
         return darkened
     return rgb
+
+
+def _make_safety_filter(env: EmbodiedEnvAdapter) -> PhysicsSafetyFilter:
+    if isinstance(env, DryRunLiberoEnv):
+        return PhysicsSafetyFilter(
+            max_delta_pos=0.08,
+            max_delta_rot=0.25,
+            max_accel=0.05,
+            smoothing_alpha=0.65,
+            gripper_bounds=(0.0, 1.0),
+        )
+    # LIBERO / robosuite uses normalized [-1, 1] delta-EEF + gripper (-1=open, +1=close)
+    return PhysicsSafetyFilter(
+        max_delta_pos=1.25,
+        max_delta_rot=1.0,
+        max_accel=1.5,
+        smoothing_alpha=0.96,
+        gripper_bounds=(-1.0, 1.0),
+    )
+
+
+def _compute_real_proprio_residual(
+    env: EmbodiedEnvAdapter,
+    safe_act: tuple[float, ...],
+    obs_delta: tuple[float, ...],
+) -> float:
+    """Compare commanded delta against actual EE progress along commanded direction.
+
+    In LIBERO OSC_POSE (20 Hz), nominal progress per unit action is ~0.015 m/step; mechanical
+    stiction/jam or opposing dynamics bias causes a sharp drop in directional progress while
+    staying near zero during normal hovering or smooth motion.
+    """
+    if isinstance(env, DryRunLiberoEnv):
+        return compute_proprio_residual(safe_act[:3], obs_delta, pos_scale=0.05)
+    cmd = (float(safe_act[0]), float(safe_act[1]), float(safe_act[2]))
+    cmd_norm = math.sqrt(cmd[0] ** 2 + cmd[1] ** 2 + cmd[2] ** 2)
+    if cmd_norm < 0.20 or len(obs_delta) < 3:
+        return 0.0
+    expected_progress = cmd_norm * 0.014
+    actual_progress = (
+        obs_delta[0] * cmd[0] + obs_delta[1] * cmd[1] + obs_delta[2] * cmd[2]
+    ) / cmd_norm
+    deficit = max(0.0, expected_progress - actual_progress)
+    # Also include lateral orthogonal drift (catches sideways action_bias cleanly)
+    expected_vec = (cmd[0] * 0.014, cmd[1] * 0.014, cmd[2] * 0.014)
+    vec_err = math.sqrt(sum((expected_vec[i] - obs_delta[i]) ** 2 for i in range(3)))
+    return round((deficit + 0.5 * vec_err) / 0.005, 4)
+
+
+def _estimate_counter_bias_delta(
+    env: EmbodiedEnvAdapter,
+    recent_cmds: Sequence[tuple[float, ...]],
+    recent_obs_deltas: Sequence[tuple[float, ...]],
+) -> tuple[float, ...] | None:
+    """Estimate a bounded corrective action delta directly from encoder tracking residuals."""
+    if not recent_cmds or not recent_obs_deltas:
+        return None
+    n = min(len(recent_cmds), len(recent_obs_deltas), 5)
+    scale = 1.0 if isinstance(env, DryRunLiberoEnv) else 0.014
+    errs = [0.0, 0.0, 0.0]
+    for idx in range(1, n + 1):
+        cmd = recent_cmds[-idx]
+        obs_d = recent_obs_deltas[-idx]
+        if len(cmd) < 3 or len(obs_d) < 3:
+            continue
+        for axis in range(3):
+            errs[axis] += (float(cmd[axis]) * scale - float(obs_d[axis])) / scale
+    mean_err = [e / n for e in errs]
+    mag = math.sqrt(sum(v * v for v in mean_err))
+    min_mag = 0.08 if isinstance(env, DryRunLiberoEnv) else 0.22
+    if mag < min_mag:
+        return None
+    # Clamp corrective delta magnitude conservatively for safety
+    max_corr = 0.08 if isinstance(env, DryRunLiberoEnv) else 0.50
+    if mag > max_corr:
+        mean_err = [v * (max_corr / mag) for v in mean_err]
+    return (round(mean_err[0], 4), round(mean_err[1], 4), round(mean_err[2], 4), 0.0, 0.0, 0.0, 0.0)
 
 
 def execute_recovery_primitive(
@@ -154,58 +233,70 @@ def execute_recovery_primitive(
     env: EmbodiedEnvAdapter,
     decision: ArbitrationDecision,
     action_history: list[tuple[float, ...]],
+    obs_delta_history: list[tuple[float, ...]],
     current_obs: EnvObservation,
 ) -> tuple[EnvObservation, RecoveryOutcome]:
     """Execute concrete physical recovery motions routed by ConformalArbitrator attribution."""
     rec = decision.recommended_recovery
     last_obs = current_obs
+    open_grip = 0.0 if isinstance(env, DryRunLiberoEnv) else -1.0
+    z_step = 0.03 if isinstance(env, DryRunLiberoEnv) else 0.35
 
     if rec is RecoveryAction.ACTIVE_VIEWPOINT_OR_VLM:
-        # Micro-pan wrist/EE slightly up and rotate to clear occlusion / lighting glare
-        obs, _, _ = env.step([(0.0, 0.0, 0.025, 0.0, 0.0, 0.08, 0.0)])
+        # Pure visual shift: micro-pan camera/wrist without injecting any spurious action residual
+        obs, _, _ = env.step([(0.0, 0.0, z_step * 0.5, 0.0, 0.0, 0.08, open_grip)])
         last_obs = obs
         return last_obs, RecoveryOutcome(
             recovered=True,
+            correction_delta=None,
             detail="active viewpoint micro-pan executed",
         )
 
     if rec is RecoveryAction.BACKTRACK_AND_RESET_VLA:
-        # Backtrack last 3 steps gently to escape OOD trajectory basin
         recent = action_history[-3:]
         inv_chunk = [
-            (-a[0] * 0.6, -a[1] * 0.6, -a[2] * 0.6, 0.0, 0.0, 0.0, 0.0)
+            (-a[0] * 0.5, -a[1] * 0.5, -a[2] * 0.5, 0.0, 0.0, 0.0, open_grip)
             for a in reversed(recent)
         ]
         if inv_chunk:
             last_obs, _, _ = env.step(inv_chunk)
+        corr = _estimate_counter_bias_delta(env, action_history, obs_delta_history)
         return last_obs, RecoveryOutcome(
             recovered=True,
             feature=last_obs.proprioception[:3],
-            correction_delta=(0.035, 0.0, -0.005, 0.0, 0.0, 0.0, 0.0),
-            detail="backtracked 3 steps and distilled anti-drift delta",
+            correction_delta=corr,
+            detail="backtracked 3 steps and estimated counter-bias delta from encoder residuals",
         )
 
     if rec is RecoveryAction.COMPLIANT_RELEASE_AND_REGRASP:
-        # Release gripper, retract +Z clearance, and re-align to clear physical jam
         if isinstance(env, DryRunLiberoEnv):
             env.set_jam(False)
         last_obs, _, _ = env.step(
             [
-                (0.0, 0.0, 0.03, 0.0, 0.0, 0.0, 0.0),
-                (0.02, 0.0, -0.015, 0.0, 0.0, 0.0, 0.0),
+                (0.0, 0.0, z_step, 0.0, 0.0, 0.0, open_grip),
+                (
+                    0.02 if isinstance(env, DryRunLiberoEnv) else 0.12,
+                    0.0,
+                    -z_step * 0.5,
+                    0.0,
+                    0.0,
+                    0.0,
+                    open_grip,
+                ),
             ]
         )
+        corr = _estimate_counter_bias_delta(env, action_history, obs_delta_history)
         return last_obs, RecoveryOutcome(
             recovered=True,
             feature=last_obs.proprioception[:3],
-            correction_delta=(0.03, 0.0, 0.01, 0.0, 0.0, 0.0, 0.0),
-            detail="compliant release & regrasp cleared contact jam",
+            correction_delta=corr,
+            detail="compliant release & regrasp cleared contact fault",
         )
 
-    # TOPOLOGY_OR_3D_MISMATCH -> retract to safe height and trigger System 2 replanning
-    last_obs, _, _ = env.step([(0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0)])
+    last_obs, _, _ = env.step([(0.0, 0.0, z_step * 1.2, 0.0, 0.0, 0.0, open_grip)])
     return last_obs, RecoveryOutcome(
         recovered=True,
+        correction_delta=None,
         detail="retracted EE and refreshed 3D scene-graph anchor",
     )
 
@@ -221,16 +312,21 @@ def run_calibration_episodes(
     """Collect held-out nominal episodes for trajectory-level conformal calibration."""
     episodes: list[list[NonconformitySignal]] = []
     for task_id in task_ids:
+        client.reset_episode()
         obs = env.reset(task_id)
         ep_sigs: list[NonconformitySignal] = []
-        shield = PhysicsSafetyFilter()
+        shield = _make_safety_filter(env)
         prev_ee = obs.proprioception[:3]
         target_pose = obs.info.get("target_pose")
 
-        for step_i in range(max_steps):
+        step_i = 0
+        while step_i < max_steps:
             req = VLAActionRequest(
                 instruction=obs.task_instruction,
                 image_b64=_encode_rgb_jpeg_b64(obs.rgb),
+                wrist_image_b64=(
+                    _encode_rgb_jpeg_b64(obs.wrist_rgb) if obs.wrist_rgb is not None else ""
+                ),
                 proprioception=obs.proprioception,
                 target_pose_map=target_pose if isinstance(target_pose, tuple) else None,
                 num_samples=num_samples,
@@ -239,26 +335,34 @@ def run_calibration_episodes(
             resp = client.predict_vla_action(req)
             if not resp.ok or not resp.action_chunk:
                 break
-            act = shield.filter_action(resp.action_chunk[0])
-            obs, done, _ = env.step([act])
-            cur_ee = obs.proprioception[:3]
-            obs_delta = tuple(cur_ee[i] - prev_ee[i] for i in range(min(3, len(cur_ee), len(prev_ee))))
-            prev_ee = cur_ee
-
-            prop_res = compute_proprio_residual(act[:3], obs_delta)
-            res_3d = 0.0
-            if isinstance(target_pose, tuple) and len(target_pose) == 3 and len(cur_ee) == 3:
-                dist = math.sqrt(sum((target_pose[i] - cur_ee[i]) ** 2 for i in range(3)))
-                res_3d = round(max(0.0, dist - 0.35), 4)
-            ep_sigs.append(
-                NonconformitySignal(
-                    visual_drift=resp.visual_drift,
-                    action_variance=resp.action_variance,
-                    residual_3d=res_3d,
-                    proprio_residual=prop_res,
+            done = False
+            succ = False
+            for raw_act in resp.action_chunk:
+                act = shield.filter_action(raw_act)
+                obs, done, succ = env.step([act])
+                step_i += 1
+                cur_ee = obs.proprioception[:3]
+                obs_delta = tuple(
+                    cur_ee[i] - prev_ee[i] for i in range(min(3, len(cur_ee), len(prev_ee)))
                 )
-            )
-            if done:
+                prev_ee = cur_ee
+
+                prop_res = _compute_real_proprio_residual(env, act, obs_delta)
+                res_3d = 0.0
+                if isinstance(target_pose, tuple) and len(target_pose) == 3 and len(cur_ee) == 3:
+                    dist = math.sqrt(sum((target_pose[i] - cur_ee[i]) ** 2 for i in range(3)))
+                    res_3d = round(max(0.0, dist - 0.35), 4)
+                ep_sigs.append(
+                    NonconformitySignal(
+                        visual_drift=resp.visual_drift,
+                        action_variance=resp.action_variance,
+                        residual_3d=res_3d,
+                        proprio_residual=prop_res,
+                    )
+                )
+                if done or succ or step_i >= max_steps:
+                    break
+            if done or succ:
                 break
         if ep_sigs:
             episodes.append(ep_sigs)
@@ -276,16 +380,22 @@ def run_single_episode(
     max_steps: int,
     num_samples: int,
     enable_distill: bool,
+    record_frames: list[npt.NDArray[np.uint8]] | None = None,
 ) -> EpisodeRecord:
     """Execute one closed-loop episode under a specified method and perturbation."""
     t0 = time.perf_counter()
+    client.reset_episode()
     obs = env.reset(task_id)
+    if record_frames is not None:
+        record_frames.append(obs.rgb.copy())
+    pert_start_step = 3 if isinstance(env, DryRunLiberoEnv) else 15
     state: dict[str, object] = {
         "obs": obs,
         "prev_ee": obs.proprioception[:3],
         "pert_active": False,
         "vlm_calls": 0,
         "action_history": [],
+        "obs_delta_history": [],
     }
     target_pose = obs.info.get("target_pose")
     target_tuple = target_pose if isinstance(target_pose, tuple) and len(target_pose) == 3 else None
@@ -293,14 +403,21 @@ def run_single_episode(
     def _build_req(step_i: int) -> VLAActionRequest:
         cur_obs = state["obs"]
         assert isinstance(cur_obs, EnvObservation)
-        if perturbation != "none" and step_i >= 3 and not bool(state.get("cleared", False)):
+        if perturbation != "none" and step_i >= pert_start_step and not bool(state.get("cleared", False)):
             state["pert_active"] = True
             if perturbation == "contact_jam" and isinstance(env, DryRunLiberoEnv):
                 env.set_jam(True)
         rgb = apply_visual_perturbation(cur_obs.rgb, perturbation, bool(state["pert_active"]))
+        wrist_b64 = ""
+        if cur_obs.wrist_rgb is not None:
+            wrist_rgb = apply_visual_perturbation(
+                cur_obs.wrist_rgb, perturbation, bool(state["pert_active"])
+            )
+            wrist_b64 = _encode_rgb_jpeg_b64(wrist_rgb)
         return VLAActionRequest(
             instruction=cur_obs.task_instruction,
             image_b64=_encode_rgb_jpeg_b64(rgb),
+            wrist_image_b64=wrist_b64,
             proprioception=cur_obs.proprioception,
             target_pose_map=target_tuple,
             num_samples=num_samples,
@@ -311,19 +428,36 @@ def run_single_episode(
         hist = state["action_history"]
         assert isinstance(hist, list)
         applied = safe_act
-        if perturbation == "action_bias" and bool(state["pert_active"]):
-            applied = (
-                safe_act[0] - 0.03,
-                safe_act[1] + 0.02,
-                safe_act[2],
-                safe_act[3],
-                safe_act[4],
-                safe_act[5],
-                safe_act[6],
-            )
-        hist.append(applied)
+        if bool(state["pert_active"]):
+            if perturbation == "contact_jam" and not isinstance(env, DryRunLiberoEnv):
+                # Physical mechanical jam/stiction: translational movement stalls to 5%
+                applied = (
+                    safe_act[0] * 0.05,
+                    safe_act[1] * 0.05,
+                    safe_act[2] * 0.05,
+                    safe_act[3] * 0.1,
+                    safe_act[4] * 0.1,
+                    safe_act[5] * 0.1,
+                    safe_act[6],
+                )
+            elif perturbation == "action_bias":
+                bx, by = (-0.03, 0.02) if isinstance(env, DryRunLiberoEnv) else (-0.35, 0.30)
+                applied = (
+                    safe_act[0] + bx,
+                    safe_act[1] + by,
+                    safe_act[2],
+                    safe_act[3],
+                    safe_act[4],
+                    safe_act[5],
+                    safe_act[6],
+                )
+        # Record commanded action (pre-disturbance) for physically accurate encoder residual estimation
+        hist.append(safe_act)
         new_obs, _, _ = env.step([applied])
         state["obs"] = new_obs
+        if record_frames is not None:
+            vis = apply_visual_perturbation(new_obs.rgb, perturbation, bool(state["pert_active"]))
+            record_frames.append(vis.copy())
 
     def _measure_sig(
         _step_i: int, safe_act: tuple[float, ...], resp: VLAActionResponse
@@ -332,11 +466,14 @@ def run_single_episode(
         assert isinstance(cur_obs, EnvObservation)
         prev_ee = state["prev_ee"]
         assert isinstance(prev_ee, tuple)
+        obs_hist = state["obs_delta_history"]
+        assert isinstance(obs_hist, list)
         cur_ee = cur_obs.proprioception[:3]
         obs_delta = tuple(cur_ee[i] - prev_ee[i] for i in range(min(3, len(cur_ee), len(prev_ee))))
         state["prev_ee"] = cur_ee
+        obs_hist.append(obs_delta)
 
-        prop_res = compute_proprio_residual(safe_act[:3], obs_delta)
+        prop_res = _compute_real_proprio_residual(env, safe_act, obs_delta)
         res_3d = 0.0
         if target_tuple is not None and len(cur_ee) == 3:
             res_3d = compute_3d_residual(
@@ -345,7 +482,6 @@ def run_single_episode(
                 observed_present=True,
                 observed_holding=False,
             )
-            # Only penalize large excess beyond nominal start distance
             res_3d = round(max(0.0, res_3d - 1.3), 4)
         return NonconformitySignal(
             visual_drift=resp.visual_drift,
@@ -357,16 +493,27 @@ def run_single_episode(
     def _on_recovery(dec: ArbitrationDecision, _step: int) -> RecoveryOutcome:
         cur_obs = state["obs"]
         hist = state["action_history"]
+        obs_hist = state["obs_delta_history"]
         assert isinstance(cur_obs, EnvObservation) and isinstance(hist, list)
+        assert isinstance(obs_hist, list)
         if dec.recommended_recovery is RecoveryAction.ACTIVE_VIEWPOINT_OR_VLM:
             state["vlm_calls"] = int(state["vlm_calls"]) + 1  # type: ignore[call-overload]
         new_obs, outcome = execute_recovery_primitive(
-            env=env, decision=dec, action_history=hist, current_obs=cur_obs
+            env=env,
+            decision=dec,
+            action_history=hist,
+            obs_delta_history=obs_hist,
+            current_obs=cur_obs,
         )
         state["obs"] = new_obs
         state["prev_ee"] = new_obs.proprioception[:3]
-        state["pert_active"] = False
-        state["cleared"] = True
+        # Transient faults (lighting/occlusion, contact jam) clear after recovery;
+        # persistent hardware calibration drift (action_bias) stays active so only
+        # ResidualActionAdapter distillation can cancel it!
+        if perturbation != "action_bias":
+            state["pert_active"] = False
+            state["cleared"] = True
+        client.reset_episode()
         if not enable_distill:
             return RecoveryOutcome(recovered=outcome.recovered, detail=outcome.detail)
         return outcome
@@ -375,7 +522,11 @@ def run_single_episode(
         # Open-loop baseline: never interrupts or recovers
         passive_arb = ConformalArbitrator(alpha=0.001, mode="split")
         controller = DualSystemClosedLoopController(
-            client=client, arbitrator=passive_arb, max_recoveries=0
+            client=client,
+            arbitrator=passive_arb,
+            safety_filter=_make_safety_filter(env),
+            prefetch_fraction=0.85,
+            max_recoveries=0,
         )
         res = controller.execute_subgoal(
             instruction=obs.task_instruction,
@@ -390,7 +541,8 @@ def run_single_episode(
         controller = DualSystemClosedLoopController(
             client=client,
             arbitrator=arbitrator,
-            safety_filter=PhysicsSafetyFilter(),
+            safety_filter=_make_safety_filter(env),
+            prefetch_fraction=0.85,
             max_recoveries=2,
         )
         res = controller.execute_subgoal(
@@ -445,6 +597,13 @@ def main() -> int:
     cli.add_argument("--max-steps", type=int, default=12, help="Max control steps per episode.")
     cli.add_argument("--num-samples", type=int, default=3, help="Multi-sample VLA draws for UQ.")
     cli.add_argument("--alpha", type=float, default=0.10, help="Target conformal risk level.")
+    cli.add_argument(
+        "--perturbations",
+        type=str,
+        default="none,lighting_shift,contact_jam",
+        help="Comma-separated runtime perturbations (none,lighting_shift,contact_jam,action_bias).",
+    )
+    cli.add_argument("--record-demo", action="store_true", help="Save task-0 comparison GIFs.")
     cli.add_argument("--output-dir", type=Path, default=REPO_ROOT / "results")
     args = cli.parse_args()
 
@@ -497,16 +656,20 @@ def main() -> int:
         # Phase B: Paired closed-loop evaluation across methods & perturbations
         logger = JSONLResultLogger(out_dir / "libero_eval.jsonl")
         logger.clear()
-        perturbations = ("none", "lighting_shift", "contact_jam")
+        perturbations = tuple(p.strip() for p in args.perturbations.split(",") if p.strip())
         methods = (
             ("1_Pure_VLA_OpenLoop", False),
-            ("2_Ours_Martingale_NoDistill", False),
+            ("2_Ours_Conformal_NoDistill", False),
             ("3_Ours_Full_ClosedLoop_Distill", True),
         )
         records: list[EpisodeRecord] = []
         for method_name, use_distill in methods:
+            client.reset_episode(clear_residual=True)
             for task_id in range(args.tasks):
                 for pert in perturbations:
+                    frames: list[npt.NDArray[np.uint8]] | None = (
+                        [] if (args.record_demo and task_id == 0 and pert != "none") else None
+                    )
                     rec = run_single_episode(
                         env=env,
                         client=client,
@@ -517,9 +680,21 @@ def main() -> int:
                         max_steps=args.max_steps,
                         num_samples=args.num_samples,
                         enable_distill=use_distill,
+                        record_frames=frames,
                     )
                     logger.append(rec)
                     records.append(rec)
+                    print(
+                        f"  [{method_name}] task={task_id} pert={pert:14s} "
+                        f"SR={int(rec.success)} steps={rec.steps:3d} "
+                        f"trig={int(rec.recovery_triggered)} attr={rec.attribution}",
+                        flush=True,
+                    )
+                    if frames:
+                        import imageio.v2 as imageio
+
+                        gif_path = out_dir / f"demo_{method_name}_t0_{pert}.gif"
+                        imageio.mimsave(str(gif_path), frames[::2], duration=100, loop=0)
 
         summaries = aggregate_by_method(records)
         table_md = render_markdown_table(summaries)

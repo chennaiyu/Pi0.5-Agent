@@ -177,7 +177,8 @@ class LeRobotVLAPolicyBackend:
 
             policy_cls = self._resolve_policy_class()
             dev = self._device if (self._device == "cpu" or torch.cuda.is_available()) else "cpu"
-            policy = policy_cls.from_pretrained(self._model_id)
+            load_source = self._prepare_compatible_checkpoint_dir(policy_cls)
+            policy = policy_cls.from_pretrained(load_source)
             policy.eval()
             policy.to(dev)
             self._policy = policy
@@ -222,6 +223,9 @@ class LeRobotVLAPolicyBackend:
                 metadata=self._meta.to_dict(),
             )
 
+        # Preserve crisp single-mode sample 0 for execution (averaging multimodal flow-matching
+        # chunks blurs grasp trajectories & discrete gripper commands), while using all M samples
+        # to quantify action_variance uncertainty.
         mean_arr = np.mean(chunks, axis=0)
         if chunks.shape[0] > 1:
             motion_dims = min(6, chunks.shape[2])
@@ -230,11 +234,12 @@ class LeRobotVLAPolicyBackend:
         else:
             action_var = 0.0
 
-        mean_chunk = tuple(tuple(round(float(v), 4) for v in row) for row in mean_arr)
+        exec_arr = chunks[0]
+        exec_chunk = tuple(tuple(round(float(v), 4) for v in row) for row in exec_arr)
         conf = round(max(0.1, min(0.99, 0.96 - 1.5 * action_var)), 3)
         return VLAActionResponse(
             ok=True,
-            action_chunk=mean_chunk,
+            action_chunk=exec_chunk,
             confidence=conf,
             action_variance=action_var,
             visual_drift=0.0,
@@ -297,7 +302,54 @@ class LeRobotVLAPolicyBackend:
             f"Could not resolve LeRobot policy class for policy_type='{kind}': {last_err}"
         )
 
+    def _prepare_compatible_checkpoint_dir(self, policy_cls: Any) -> str:
+        """Filter unknown v0.4+ config.json fields (e.g. use_peft/rtc_config) for LeRobot v0.3."""
+        import tempfile
+        from dataclasses import fields
+        from pathlib import Path
+
+        local_dir = Path(self._model_id)
+        if not local_dir.is_dir():
+            try:
+                from huggingface_hub import snapshot_download
+
+                local_dir = Path(snapshot_download(self._model_id, local_files_only=True))
+            except (ImportError, OSError, ValueError, RuntimeError):
+                return self._model_id
+
+        cfg_path = local_dir / "config.json"
+        cfg_cls = getattr(policy_cls, "config_class", None)
+        if not cfg_path.exists() or cfg_cls is None:
+            return str(local_dir)
+
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_cfg, dict):
+                return str(local_dir)
+            valid_fields = {f.name for f in fields(cfg_cls)} | {"type"}
+            unknown = [k for k in raw_cfg if k not in valid_fields]
+            if not unknown:
+                return str(local_dir)
+
+            cleaned = {k: v for k, v in raw_cfg.items() if k in valid_fields}
+            compat_dir = Path(tempfile.mkdtemp(prefix="pi05_lerobot_compat_"))
+            (compat_dir / "config.json").write_text(
+                json.dumps(cleaned, indent=2), encoding="utf-8"
+            )
+            for item in local_dir.iterdir():
+                if item.name == "config.json":
+                    continue
+                target = compat_dir / item.name
+                try:
+                    target.symlink_to(item.resolve())
+                except OSError:
+                    continue
+            return str(compat_dir)
+        except (OSError, ValueError, TypeError):
+            return str(local_dir)
+
     def _sync_metadata_from_policy(self, policy: Any, device: str) -> None:
+        self._load_processor_normalization_stats(policy, device)
         self._sanitize_normalization_stats(policy)
         cfg = getattr(policy, "config", None)
         raw_horizon = int(
@@ -319,6 +371,68 @@ class LeRobotVLAPolicyBackend:
             action_horizon=horizon,
             action_dim=act_dim,
         )
+
+    def _load_processor_normalization_stats(self, policy: Any, device: str) -> None:
+        """Load LeRobot v0.4+ processor safetensors stats into v0.3 Normalize/Unnormalize buffers."""
+        try:
+            from pathlib import Path
+
+            import torch
+            from huggingface_hub import snapshot_download
+            from safetensors.torch import load_file
+        except ImportError:
+            return
+
+        local_dir = Path(self._model_id)
+        if not local_dir.is_dir():
+            try:
+                local_dir = Path(snapshot_download(self._model_id, local_files_only=True))
+            except (OSError, ValueError, RuntimeError):
+                return
+
+        stats: dict[str, Any] = {}
+        for st_path in sorted(local_dir.glob("*processor*.safetensors")):
+            try:
+                stats.update(load_file(str(st_path)))
+            except (OSError, ValueError, RuntimeError):
+                continue
+        if not stats:
+            return
+
+        # Map LeRobot stat keys (e.g. "observation.state.mean", "action.std") onto policy buffers/params
+        for attr in ("normalize_inputs", "normalize_targets", "unnormalize_outputs"):
+            mod = getattr(policy, attr, None)
+            if mod is None:
+                continue
+            tensors: list[tuple[str, Any]] = []
+            if hasattr(mod, "named_buffers"):
+                tensors.extend(mod.named_buffers())
+            if hasattr(mod, "named_parameters"):
+                tensors.extend(mod.named_parameters())
+            for name, buf in tensors:
+                if not isinstance(buf, torch.Tensor) or not buf.is_floating_point():
+                    continue
+                stat_val = self._match_stat_tensor(name, stats)
+                if stat_val is not None and tuple(stat_val.shape) == tuple(buf.shape):
+                    buf.data.copy_(stat_val.to(device=device, dtype=buf.dtype))
+
+    @staticmethod
+    def _match_stat_tensor(buffer_name: str, stats: dict[str, Any]) -> Any | None:
+        # e.g. "buffer_observation_state.mean" -> key="observation.state", field="mean"
+        parts = buffer_name.split(".")
+        if len(parts) < 2:
+            return None
+        field = parts[-1]
+        prefix = parts[0].removeprefix("buffer_")
+        candidates = (
+            f"{prefix}.{field}",
+            f"{prefix.replace('_', '.')}.{field}",
+            f"{prefix.replace('_', '.', 1)}.{field}",
+        )
+        for cand in candidates:
+            if cand in stats:
+                return stats[cand]
+        return None
 
     @staticmethod
     def _sanitize_normalization_stats(policy: Any) -> None:
@@ -354,6 +468,9 @@ class LeRobotVLAPolicyBackend:
 
     def _sample_policy_chunks(self, request: VLAActionRequest) -> np.ndarray:
         rgb = self._decode_rgb(request.image_b64)
+        wrist_rgb = (
+            self._decode_rgb(request.wrist_image_b64) if request.wrist_image_b64 else rgb
+        )
         m = max(1, request.num_samples)
 
         try:
@@ -367,6 +484,7 @@ class LeRobotVLAPolicyBackend:
             batch = self._build_batch(
                 request=request,
                 rgb=rgb,
+                wrist_rgb=wrist_rgb,
                 torch_mod=torch,
                 jitter_std=0.002 if sample_idx > 0 else 0.0,
                 rng=rng,
@@ -406,6 +524,7 @@ class LeRobotVLAPolicyBackend:
         *,
         request: VLAActionRequest,
         rgb: np.ndarray,
+        wrist_rgb: np.ndarray,
         torch_mod: Any,
         jitter_std: float,
         rng: np.random.Generator,
@@ -427,14 +546,18 @@ class LeRobotVLAPolicyBackend:
         if not img_keys:
             img_keys = ["observation.images.top"]
 
-        img_float = rgb.astype(np.float32) / 255.0
-        if jitter_std > 0.0:
-            img_float = np.clip(
-                img_float + rng.normal(0.0, jitter_std, size=img_float.shape).astype(np.float32),
-                0.0,
-                1.0,
-            )
-        img_chw = np.transpose(img_float, (2, 0, 1))[None, ...]  # (1, 3, H, W)
+        def _prep_img(arr: np.ndarray) -> np.ndarray:
+            img_float = arr.astype(np.float32) / 255.0
+            if jitter_std > 0.0:
+                img_float = np.clip(
+                    img_float + rng.normal(0.0, jitter_std, size=img_float.shape).astype(np.float32),
+                    0.0,
+                    1.0,
+                )
+            return np.transpose(img_float, (2, 0, 1))[None, ...]
+
+        main_chw = _prep_img(rgb)
+        wrist_chw = _prep_img(wrist_rgb)
 
         state_vec = np.zeros((1, state_dim), dtype=np.float32)
         for idx, val in enumerate(request.proprioception[:state_dim]):
@@ -442,16 +565,31 @@ class LeRobotVLAPolicyBackend:
         if jitter_std > 0.0:
             state_vec += rng.normal(0.0, jitter_std, size=state_vec.shape).astype(np.float32)
 
-        batch: dict[str, Any] = {"task": [request.instruction]}
-        if torch_mod is not None:
-            dev = self._device
-            for key in img_keys:
-                batch[key] = torch_mod.from_numpy(img_chw).to(device=dev)
-            batch["observation.state"] = torch_mod.from_numpy(state_vec).to(device=dev)
-        else:
-            for key in img_keys:
-                batch[key] = img_chw
-            batch["observation.state"] = state_vec
+        task_str = (
+            request.instruction.rstrip("\n") + "\n"
+            if self._policy_type == "smolvla"
+            else request.instruction
+        )
+        batch: dict[str, Any] = {"task": [task_str]}
+        for idx_k, key in enumerate(img_keys):
+            low_k = key.lower()
+            is_wrist = (
+                "wrist" in low_k
+                or "hand" in low_k
+                or low_k.endswith(("camera2", "image2"))
+                or (idx_k == 1 and len(img_keys) >= 2)
+            )
+            chosen = wrist_chw if is_wrist else main_chw
+            batch[key] = (
+                torch_mod.from_numpy(chosen).to(device=self._device)
+                if torch_mod is not None
+                else chosen
+            )
+        batch["observation.state"] = (
+            torch_mod.from_numpy(state_vec).to(device=self._device)
+            if torch_mod is not None
+            else state_vec
+        )
         return batch
 
     def _decode_rgb(self, image_b64: str) -> np.ndarray:
@@ -578,7 +716,12 @@ class RuntimeInferenceServer:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
 
             def do_POST(self) -> None:
-                if self.path not in {"/v1/vla/act", "/v1/vla/distill", "/v1/vla/feedback"}:
+                if self.path not in {
+                    "/v1/vla/act",
+                    "/v1/vla/distill",
+                    "/v1/vla/feedback",
+                    "/v1/vla/reset",
+                }:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
                     return
                 try:
@@ -587,6 +730,19 @@ class RuntimeInferenceServer:
                     body = json.loads(raw) if raw else {}
                     if not isinstance(body, dict):
                         raise TypeError("request body must be a JSON object")
+
+                    if self.path == "/v1/vla/reset":
+                        visual_drift.reset()
+                        policy_obj = getattr(backend, "_policy", None)
+                        if policy_obj is not None and hasattr(policy_obj, "reset"):
+                            policy_obj.reset()
+                        if body.get("clear_residual"):
+                            residual._demos.clear()
+                            residual._weights.clear()
+                            residual._prototypes.clear()
+                            residual._trust.clear()
+                        self._send_json(HTTPStatus.OK, {"ok": True})
+                        return
 
                     if self.path == "/v1/vla/distill":
                         dreq = RecoveryDistillRequest.from_dict(body)

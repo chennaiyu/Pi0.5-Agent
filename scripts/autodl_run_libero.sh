@@ -7,15 +7,15 @@
 set -euo pipefail
 
 DATA_DIR="${DATA_DIR:-/root/autodl-tmp}"
-ENV_NAME="${ENV_NAME:-pi05_gpu}"
-MODEL_ID="${MODEL_ID:-lerobot/smolvla_base}"
+ENV_NAME="${ENV_NAME:-base}"
+MODEL_ID="${MODEL_ID:-lerobot/smolvla_libero}"
 POLICY_TYPE="${POLICY_TYPE:-auto}"
-VISUAL_ENCODER="${VISUAL_ENCODER:-dinov2}"
+VISUAL_ENCODER="${VISUAL_ENCODER:-spatial}"
 SUITE="${SUITE:-libero_spatial}"
 TASKS="${TASKS:-5}"
 CAL_EPISODES="${CAL_EPISODES:-10}"
-MAX_STEPS="${MAX_STEPS:-120}"
-NUM_SAMPLES="${NUM_SAMPLES:-3}"
+MAX_STEPS="${MAX_STEPS:-220}"
+NUM_SAMPLES="${NUM_SAMPLES:-2}"
 ALPHA="${ALPHA:-0.10}"
 PORT="${PORT:-8090}"
 AUTO_SHUTDOWN="${AUTO_SHUTDOWN:-0}"
@@ -26,6 +26,8 @@ mkdir -p "${OUT_DIR}"
 
 export HF_HOME="${DATA_DIR}/hf_cache"
 export TORCH_HOME="${DATA_DIR}/torch_cache"
+export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+export HF_HUB_DISABLE_XET=1
 export MUJOCO_GL="egl"
 
 eval "$(conda shell.bash hook)"

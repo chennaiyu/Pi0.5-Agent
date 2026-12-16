@@ -100,6 +100,22 @@ class RemoteRuntimeClient:
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
             return None
 
+    def reset_episode(self, *, clear_residual: bool = False) -> bool:
+        """Reset server-side visual drift reference and policy temporal buffers for a new episode."""
+        body = json.dumps({"clear_residual": clear_residual}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/vla/reset",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return bool(isinstance(data, dict) and data.get("ok"))
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            return False
+
 
 class RemoteVLASkillAdapter:
     """SkillPort executing System 1 VLA chunks via RemoteRuntimeClient with deterministic fallback."""

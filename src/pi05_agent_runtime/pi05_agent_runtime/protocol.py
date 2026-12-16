@@ -33,6 +33,7 @@ class VLAActionRequest:
 
     instruction: str
     image_b64: str = ""
+    wrist_image_b64: str = ""
     proprioception: tuple[float, ...] = ()
     target_pose_map: tuple[float, float, float] | None = None
     num_samples: int = 1
@@ -43,6 +44,7 @@ class VLAActionRequest:
         return {
             "instruction": self.instruction,
             "image_b64": self.image_b64,
+            "wrist_image_b64": self.wrist_image_b64,
             "proprioception": list(self.proprioception),
             "target_pose_map": list(self.target_pose_map) if self.target_pose_map else None,
             "num_samples": self.num_samples,
@@ -62,6 +64,7 @@ class VLAActionRequest:
         return cls(
             instruction=str(data.get("instruction", "")),
             image_b64=str(data.get("image_b64", "")),
+            wrist_image_b64=str(data.get("wrist_image_b64", "")),
             proprioception=tuple(float(v) for v in raw_prop),
             target_pose_map=pose,
             num_samples=max(1, int(data.get("num_samples", 1))),

@@ -1,11 +1,25 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import numpy as np
 import numpy.typing as npt
+
+
+def _quat_to_axis_angle(quat: Sequence[float]) -> tuple[float, float, float]:
+    """Convert xyzw quaternion to 3D axis-angle vector matching robosuite/LIBERO convention."""
+    if len(quat) != 4:
+        return (0.0, 0.0, 0.0)
+    qx, qy, qz, qw = float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3])
+    qw = max(-1.0, min(1.0, qw))
+    den = math.sqrt(max(0.0, 1.0 - qw * qw))
+    if den < 1e-6:
+        return (0.0, 0.0, 0.0)
+    angle = 2.0 * math.acos(qw)
+    return (qx * angle / den, qy * angle / den, qz * angle / den)
 
 
 @dataclass(frozen=True)
@@ -17,6 +31,7 @@ class EnvObservation:
     proprioception: tuple[float, ...]
     task_instruction: str
     step_index: int = 0
+    wrist_rgb: npt.NDArray[np.uint8] | None = None
     info: Mapping[str, Any] = field(default_factory=dict)
 
 
@@ -95,6 +110,15 @@ class LiberoEnvAdapter:
         )
         self._env.seed(0)
         raw_obs = self._env.reset()
+        try:
+            init_states = task_suite.get_task_init_states(task_id)
+            if len(init_states) > 0:
+                raw_obs = self._env.set_init_state(init_states[0])
+                # Standard LIBERO 10-step object-settling warmup (no-op open gripper)
+                for _ in range(10):
+                    raw_obs, _, _, _ = self._env.step([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0])
+        except (AttributeError, IndexError, ValueError, OSError):
+            pass
         self._instruction = str(task.language)
         self._step_index = 0
         self._last_done = False
@@ -128,18 +152,35 @@ class LiberoEnvAdapter:
     def _convert_obs(self, raw_obs: Mapping[str, Any]) -> EnvObservation:
         rgb_key = f"{self._camera_name}_image"
         depth_key = f"{self._camera_name}_depth"
-        rgb = np.asarray(raw_obs.get(rgb_key, np.zeros((self._image_height, self._image_width, 3))), dtype=np.uint8)
+        raw_rgb = raw_obs.get(rgb_key)
+        if raw_rgb is None:
+            rgb = np.zeros((self._image_height, self._image_width, 3), dtype=np.uint8)
+        else:
+            # Flip 180 deg to match official LIBERO / LeRobot / OpenVLA image orientation
+            rgb = np.ascontiguousarray(np.asarray(raw_rgb, dtype=np.uint8)[::-1, ::-1])
+
+        raw_wrist = raw_obs.get("robot0_eye_in_hand_image")
+        wrist_rgb = (
+            np.ascontiguousarray(np.asarray(raw_wrist, dtype=np.uint8)[::-1, ::-1])
+            if raw_wrist is not None
+            else None
+        )
+
         depth_raw = raw_obs.get(depth_key)
         depth = np.asarray(depth_raw, dtype=np.float32) if depth_raw is not None else None
-        ee_pos = raw_obs.get("robot0_eef_pos", ())
-        gripper = raw_obs.get("robot0_gripper_qpos", ())
-        prop = tuple(float(x) for x in ee_pos) + tuple(float(x) for x in gripper)
+
+        # Official 8-DoF LIBERO state: [eef_pos (3), axis_angle (3), gripper_qpos (2)]
+        ee_pos = tuple(float(x) for x in raw_obs.get("robot0_eef_pos", (0.0, 0.0, 0.0)))
+        ee_axis = _quat_to_axis_angle(raw_obs.get("robot0_eef_quat", (0.0, 0.0, 0.0, 1.0)))
+        gripper = tuple(float(x) for x in raw_obs.get("robot0_gripper_qpos", (0.0, 0.0)))
+        prop = ee_pos + ee_axis + gripper
         return EnvObservation(
             rgb=rgb,
             depth=depth,
             proprioception=prop,
             task_instruction=self._instruction,
             step_index=self._step_index,
+            wrist_rgb=wrist_rgb,
         )
 
 

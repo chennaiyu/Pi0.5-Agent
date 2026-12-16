@@ -28,6 +28,7 @@
 - [03_rua_literature_review.md](./research/03_rua_literature_review.md) — **2026.10–12 核心 RUA 文献精读与对比**（OpenRUA / uni-robot-agent / Fast-RUA / SpecRUA / Unified-RUA）
 - [04_benchmarks_guide.md](./research/04_benchmarks_guide.md) — **公开 Benchmark 选型与对接指南**（LIBERO / LIBERO-Pro 2.0 / RoboCasa / RoboDojo / RoboTwin / ManiSkill3）
 - [05_paper_proposal_draft.md](./research/05_paper_proposal_draft.md) — **顶会/顶刊论文初期框架与高竞争力创新点提案**（Conformal 双系统仲裁 + 3D 残差 + 8 页结构提纲）
+- [06_first_real_libero_results.md](./research/06_first_real_libero_results.md) — **首批真实 RTX 4090D + `SmolVLA` + `LIBERO-Spatial` 闭环实验报告与误差诊断**
 
 ## 4. 先验知识学习库（`study/`）
 

@@ -10,6 +10,7 @@ for pkg in ("pi05_agent_core", "pi05_agent_application", "pi05_agent_runtime"):
     if pkg_dir not in sys.path:
         sys.path.insert(0, pkg_dir)
 
+from pi05_agent_runtime.residual_adapter import ResidualActionAdapter
 from pi05_agent_runtime.server import (
     LeRobotVLAPolicyBackend,
     RuntimeInferenceServer,
@@ -71,6 +72,18 @@ def main() -> int:
         default="spatial",
         help="Visual drift encoder: 'spatial' (CPU <1ms) or 'dinov2' (GPU DINOv2-small ~2ms).",
     )
+    cli.add_argument(
+        "--residual-max-norm",
+        type=float,
+        default=0.50,
+        help="Max residual correction L2 norm (0.50 for LIBERO [-1,1] actions).",
+    )
+    cli.add_argument(
+        "--residual-ramp",
+        type=int,
+        default=1,
+        help="Number of distilled recoveries to reach full beta=1.0.",
+    )
     args = cli.parse_args()
 
     backend: VLAPolicyBackend
@@ -97,6 +110,11 @@ def main() -> int:
         host=args.host,
         port=args.port,
         backend=backend,
+        residual_adapter=ResidualActionAdapter(
+            action_dim=backend.metadata.action_dim,
+            max_delta_norm=args.residual_max_norm,
+            ramp_samples=args.residual_ramp,
+        ),
         visual_drift_estimator=VisualDriftEstimator(encoder=vis_enc),
     )
     print(

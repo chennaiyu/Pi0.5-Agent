@@ -23,11 +23,13 @@ class PhysicsSafetyFilter:
         max_delta_rot: float = 0.25,
         max_accel: float = 0.05,
         smoothing_alpha: float = 0.65,
+        gripper_bounds: tuple[float, float] = (0.0, 1.0),
     ) -> None:
         self._max_pos = max_delta_pos
         self._max_rot = max_delta_rot
         self._max_accel = max_accel
         self._smoothing_alpha = smoothing_alpha
+        self._gripper_min, self._gripper_max = gripper_bounds
         self._prev_action: tuple[float, ...] | None = None
 
     def reset(self) -> None:
@@ -67,9 +69,9 @@ class PhysicsSafetyFilter:
                     blended = self._prev_action[idx] + math.copysign(self._max_accel, delta)
                 vals[idx] = blended
 
-        # Keep gripper slot (index 6+) discrete/clamped in [0, 1]
+        # Keep gripper slot (index 6+) within configured bounds ([0, 1] or [-1, 1] for LIBERO)
         for idx in range(6, len(vals)):
-            vals[idx] = max(0.0, min(1.0, vals[idx]))
+            vals[idx] = max(self._gripper_min, min(self._gripper_max, vals[idx]))
 
         safe = tuple(round(v, 5) for v in vals)
         self._prev_action = safe
@@ -153,17 +155,26 @@ class AsyncChunkExecutor:
 
                 raw_act = current_chunk[chunk_idx]
 
-                if pending_future is not None and pending_future.done():
+                # Boundary-preserving temporal ensembling: wait until chunk finishes so horizon
+                # is preserved, blend only continuous motion dims (0..5), never average gripper.
+                if (
+                    chunk_idx == len(current_chunk) - 1
+                    and pending_future is not None
+                    and pending_future.done()
+                ):
                     next_resp = pending_future.result()
                     rpc_calls += 1
                     pending_future = None
                     if next_resp.ok and next_resp.action_chunk:
                         w = self._ensemble_weight
-                        blended = tuple(
-                            w * float(next_resp.action_chunk[0][j]) + (1.0 - w) * float(raw_act[j])
-                            for j in range(min(len(raw_act), len(next_resp.action_chunk[0])))
+                        nxt0 = next_resp.action_chunk[0]
+                        dim = min(len(raw_act), len(nxt0))
+                        raw_act = tuple(
+                            (w * float(nxt0[j]) + (1.0 - w) * float(raw_act[j]))
+                            if j < 6
+                            else float(raw_act[j])
+                            for j in range(dim)
                         )
-                        raw_act = blended
                         current_resp = next_resp
                         max_beta = max(
                             max_beta, float(current_resp.metadata.get("residual_beta", 0.0))
