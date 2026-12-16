@@ -1,1 +1,0 @@
-"""ROS-independent autonomy domain."""

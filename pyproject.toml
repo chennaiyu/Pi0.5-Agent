@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pi05-agent"
-version = "0.1.0"
-description = "ROS 2 independent autonomy core for a mobile dual-arm robot"
+version = "0.2.0"
+description = "Conformal dual-system runtime shielding and test-time ARX dynamics adaptation for frozen VLAs"
 requires-python = ">=3.10"
 dependencies = []
 
@@ -23,11 +23,8 @@ sim = [
 [tool.pytest.ini_options]
 pythonpath = [
     ".",
-    "src/pi05_agent_core",
     "src/pi05_agent_application",
     "src/pi05_agent_benchmarks",
-    "src/pi05_agent_navigation",
-    "src/pi05_agent_perception",
     "src/pi05_agent_runtime",
     "src/pi05_agent_sim",
 ]
@@ -41,20 +38,14 @@ target-version = "py310"
 python_version = "3.12"
 strict = true
 mypy_path = [
-    "src/pi05_agent_core",
     "src/pi05_agent_application",
     "src/pi05_agent_benchmarks",
-    "src/pi05_agent_navigation",
-    "src/pi05_agent_perception",
     "src/pi05_agent_runtime",
     "src/pi05_agent_sim",
 ]
 packages = [
-    "pi05_agent_core",
     "pi05_agent_application",
     "pi05_agent_benchmarks",
-    "pi05_agent_navigation",
-    "pi05_agent_perception",
     "pi05_agent_runtime",
     "pi05_agent_sim",
 ]
@@ -62,9 +53,9 @@ packages = [
 [[tool.mypy.overrides]]
 module = [
     "mujoco", "mujoco.*", "imageio", "imageio.*", "PIL", "PIL.*",
-    "ultralytics", "ultralytics.*", "torch", "torch.*",
-    "transformers", "transformers.*", "lerobot", "lerobot.*",
-    "huggingface_hub", "huggingface_hub.*", "safetensors", "safetensors.*",
-    "libero", "libero.*", "robocasa", "robocasa.*", "robosuite", "robosuite.*",
+    "torch", "torch.*", "transformers", "transformers.*",
+    "lerobot", "lerobot.*", "huggingface_hub", "huggingface_hub.*",
+    "safetensors", "safetensors.*", "libero", "libero.*",
+    "robocasa", "robocasa.*", "robosuite", "robosuite.*",
 ]
 ignore_missing_imports = true

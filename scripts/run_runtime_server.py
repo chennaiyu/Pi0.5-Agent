@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-for pkg in ("pi05_agent_core", "pi05_agent_application", "pi05_agent_runtime"):
+for pkg in ("pi05_agent_application", "pi05_agent_runtime"):
     pkg_dir = str(REPO_ROOT / "src" / pkg)
     if pkg_dir not in sys.path:
         sys.path.insert(0, pkg_dir)

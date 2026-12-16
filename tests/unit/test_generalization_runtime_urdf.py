@@ -1,94 +1,16 @@
 from pathlib import Path
 
-from pi05_agent_application.rua_harness import (
-    DeterministicRUAPolicy,
-    RobotToolRegistry,
-    RUAAgentRunner,
-)
-from pi05_agent_application.scene_graph import DynamicSceneGraph
-from pi05_agent_application.skill_registry import SkillRegistry
-from pi05_agent_core.domain import (
-    ReasonCode,
-    RelationType,
-    SafetyPolicy,
-    TaskRequest,
-)
-from pi05_agent_navigation.waypoint_planner import WaypointSearchPlanner
-from pi05_agent_perception.color_vision import ColorBlobVisionDetector
-from pi05_agent_perception.goal_parser import RuleBasedGoalParser
-from pi05_agent_runtime.client import RemoteRuntimeClient, RemoteVLASkillAdapter
+from pi05_agent_runtime.client import RemoteRuntimeClient
 from pi05_agent_runtime.protocol import VLAActionRequest
 from pi05_agent_runtime.server import RuntimeInferenceServer, StubVLAPolicyBackend
-from pi05_agent_sim.mujoco_adapters import MuJoCoNavigationAdapter, MuJoCoVisionAdapter
-from pi05_agent_sim.mujoco_skills import (
-    MuJoCoManipulationAdapter,
-    MuJoCoPickSkill,
-    MuJoCoPlaceSkill,
-)
-from pi05_agent_sim.mujoco_world import MuJoCoSimWorld
 from pi05_agent_sim.urdf_loader import (
     load_urdf_to_mujoco,
     preprocess_urdf_xml,
     sample_arm_urdf_path,
 )
 
-from tests.fakes.providers import RecordingEvents, apartment_waypoints
 
-
-def test_cross_room_pick_and_place_updates_scene_graph_and_physics() -> None:
-    world = MuJoCoSimWorld(image_width=160, image_height=120)
-    try:
-        candidates, zones = apartment_waypoints()
-        scene_graph = DynamicSceneGraph()
-        safety = SafetyPolicy(allow_navigation=True, allow_manipulation=True)
-        navigator = MuJoCoNavigationAdapter(world)
-        manip = MuJoCoManipulationAdapter(world)
-
-        skills = SkillRegistry(scene_graph=scene_graph, safety=safety)
-        skills.register(MuJoCoPickSkill(manip, scene_graph))
-        skills.register(MuJoCoPlaceSkill(world))
-
-        registry = RobotToolRegistry(
-            planner=WaypointSearchPlanner(candidates, candidate_zones=zones),
-            navigator=navigator,
-            vision=MuJoCoVisionAdapter(
-                world,
-                ColorBlobVisionDetector(min_pixels=20, enable_shape_filter=True),
-                min_confidence=0.70,
-                min_consistent_frames=2,
-            ),
-            memory=scene_graph,
-            manipulation=manip,
-            skill_registry=skills,
-            safety=safety,
-            min_confidence=0.70,
-        )
-        runner = RUAAgentRunner(
-            registry=registry,
-            policy=DeterministicRUAPolicy(RuleBasedGoalParser()),
-            events=RecordingEvents(),
-            max_steps=24,
-        )
-
-        run_res = runner.run(TaskRequest("去厨房拿红杯子放到书房"))
-
-        assert run_res.task_result.success
-        assert navigator.visited == ["kitchen_table", "study_desk"]
-        # Holding cleared after place, and scene graph now records cup ON study_desk
-        assert scene_graph.holding_observation_id is None
-        assert world.held_object_name is None
-        assert any(
-            edge.relation is RelationType.ON and edge.target_id == "study_desk"
-            for edge in scene_graph.relations()
-        )
-        recalled = scene_graph.recall(RuleBasedGoalParser().parse("红杯子"), max_age_s=60.0)
-        assert recalled is not None
-        assert recalled[0] == "study_desk"
-    finally:
-        world.close()
-
-
-def test_runtime_client_server_loopback_and_graceful_fallback() -> None:
+def test_runtime_client_server_loopback_and_graceful_offline_handling() -> None:
     server = RuntimeInferenceServer(
         host="127.0.0.1",
         port=0,
@@ -104,28 +26,22 @@ def test_runtime_client_server_loopback_and_graceful_fallback() -> None:
 
         resp = client.predict_vla_action(
             VLAActionRequest(
-                instruction="pick red cup",
-                target_pose_map=(2.6, 2.4, 0.8),
+                instruction="pick black bowl",
+                target_pose_map=(0.28, 0.04, 0.76),
             )
         )
         assert resp.ok
         assert len(resp.action_chunk) == 6
         assert len(resp.action_chunk[0]) == 7
-
-        skill = RemoteVLASkillAdapter(client=client, skill_name="pick")
-        outcome = skill.execute({"observation_id": "obs-1", "instruction": "pick red cup"}, 5.0)
-        assert outcome.success
-        assert outcome.metadata["vla_steps"] == 6
     finally:
         server.stop()
 
     # After server stops, RemoteRuntimeClient reports unavailable cleanly without crashing
     offline_client = RemoteRuntimeClient(base_url, timeout_s=0.5)
     assert offline_client.health() is None
-    offline_skill = RemoteVLASkillAdapter(client=offline_client, skill_name="pick")
-    failed = offline_skill.execute({"observation_id": "obs-1"}, 2.0)
-    assert not failed.success
-    assert failed.metadata.get("reason_code") == ReasonCode.PROVIDER_UNAVAILABLE.value
+    offline_resp = offline_client.predict_vla_action(VLAActionRequest(instruction="pick black bowl"))
+    assert not offline_resp.ok
+    assert "unavailable" in offline_resp.error
 
 
 def test_urdf_loader_rewrites_package_uri_and_simulates_sample_arm() -> None:

@@ -1,7 +1,7 @@
 """Client-Server inference runtime decoupling heavy GPU models from the robot brain."""
 
 from .async_executor import AsyncChunkExecutor, AsyncExecutionReport, PhysicsSafetyFilter
-from .client import RemoteRuntimeClient, RemoteVLASkillAdapter
+from .client import RemoteRuntimeClient
 from .closed_loop import (
     ClosedLoopEpisodeResult,
     DualSystemClosedLoopController,
@@ -41,7 +41,6 @@ __all__ = [
     "RecoveryDistillRequest",
     "RecoveryOutcome",
     "RemoteRuntimeClient",
-    "RemoteVLASkillAdapter",
     "ResidualActionAdapter",
     "ResidualFeedbackRequest",
     "RuntimeInferenceServer",

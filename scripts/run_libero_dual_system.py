@@ -14,7 +14,6 @@ from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 for pkg in (
-    "pi05_agent_core",
     "pi05_agent_application",
     "pi05_agent_benchmarks",
     "pi05_agent_runtime",

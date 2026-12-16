@@ -1,4 +1,0 @@
-string task_id
----
-bool accepted
-string reason

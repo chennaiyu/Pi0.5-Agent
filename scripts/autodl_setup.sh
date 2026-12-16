@@ -40,7 +40,7 @@ pip install mujoco numpy pyyaml pillow imageio imageio-ffmpeg transformers timm 
 pip install "lerobot[smolvla]" || pip install lerobot
 
 # Install Pi0.5-Agent modular packages in editable mode
-for pkg in pi05_agent_core pi05_agent_application pi05_agent_runtime pi05_agent_benchmarks pi05_agent_navigation pi05_agent_perception pi05_agent_sim; do
+for pkg in pi05_agent_application pi05_agent_runtime pi05_agent_benchmarks pi05_agent_sim; do
   if [ -d "${REPO_DIR}/src/${pkg}" ]; then
     pip install --no-deps -e "${REPO_DIR}/src/${pkg}"
   fi
