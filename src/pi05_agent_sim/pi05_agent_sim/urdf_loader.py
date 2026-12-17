@@ -70,13 +70,28 @@ class LoadedURDFRobot:
             renderer.close()
 
 
+def _is_binary_stl(path: Path) -> bool:
+    """Return True if path is a valid binary STL (MuJoCo rejects ASCII STL files)."""
+    try:
+        size = path.stat().st_size
+        if size < 84:
+            return False
+        with path.open("rb") as fh:
+            header = fh.read(84)
+        n_tris = int.from_bytes(header[80:84], byteorder="little", signed=False)
+        return n_tris > 0 and (84 + 50 * n_tris) == size
+    except OSError:
+        return False
+
+
 def preprocess_urdf_xml(
     urdf_text: str,
     *,
     mesh_dir: Path | None = None,
     package_paths: Mapping[str, Path] | None = None,
+    prefer_convex_collision: bool = True,
 ) -> str:
-    """Resolve ROS package:// mesh URIs and inject <mujoco><compiler .../></mujoco> if missing."""
+    """Resolve ROS package:// mesh URIs, prefer binary .convex.stl collisions, and inject MuJoCo compiler."""
     processed = urdf_text
 
     # 1. Resolve package://<pkg_name>/<subpath> into local filesystem paths
@@ -89,7 +104,31 @@ def preprocess_urdf_xml(
 
     processed = re.sub(r"package://([^/\"']+)/([^\"']+)", _replace_pkg_uri, processed)
 
-    # 2. Inject <mujoco><compiler .../></mujoco> block if not already present
+    # 2. Optionally swap <collision> STL meshes to sibling binary *.convex.stl when valid
+    if prefer_convex_collision and mesh_dir is not None:
+
+        def _swap_collision_mesh(block: re.Match[str]) -> str:
+            text = block.group(0)
+
+            def _sub_file(m: re.Match[str]) -> str:
+                raw_path = m.group(1)
+                cand = Path(raw_path)
+                resolved = cand if cand.is_absolute() else (mesh_dir / cand)
+                convex = Path(f"{resolved}.convex.stl")
+                if convex.exists() and _is_binary_stl(convex):
+                    return f'filename="{raw_path}.convex.stl"'
+                return m.group(0)
+
+            return re.sub(r'filename="([^"]+)"', _sub_file, text)
+
+        processed = re.sub(
+            r"<collision\b[^>]*>.*?</collision>",
+            _swap_collision_mesh,
+            processed,
+            flags=re.DOTALL,
+        )
+
+    # 3. Inject <mujoco><compiler .../></mujoco> block if not already present
     if "<mujoco>" not in processed and "<robot" in processed:
         mesh_attr = f' meshdir="{mesh_dir.as_posix()}"' if mesh_dir is not None else ""
         mujoco_block = (
@@ -108,11 +147,22 @@ def load_urdf_to_mujoco(
     package_paths: Mapping[str, Path] | None = None,
     add_position_actuators: bool = True,
     default_kp: float = 80.0,
+    timestep: float = 0.002,
+    joint_armature: float = 0.005,
+    joint_damping: float = 0.15,
+    disable_self_collision: bool = False,
+    prefer_convex_collision: bool = True,
     add_floor: bool = True,
     attach_camera_body: str | None = "ee_link",
     camera_name: str = "wrist_cam",
+    overview_camera_pos: tuple[float, float, float] = (0.95, -0.95, 0.75),
 ) -> LoadedURDFRobot:
-    """Load a standard ROS URDF into MuJoCo via MjSpec, auto-binding actuators and camera."""
+    """Load a standard ROS URDF into MuJoCo via MjSpec, auto-binding actuators and camera.
+
+    Supports both rigid robot arms and lightweight dexterous hands (e.g. Linker Hand L20) via
+    ``mjINT_IMPLICITFAST`` integration, joint armature/damping stabilization, optional
+    ``.convex.stl`` collision substitution, and internal self-collision masking.
+    """
     path = Path(urdf_path).resolve()
     if not path.exists():
         raise FileNotFoundError(f"URDF file not found: {path}")
@@ -122,10 +172,12 @@ def load_urdf_to_mujoco(
         raw_xml,
         mesh_dir=path.parent,
         package_paths=package_paths,
+        prefer_convex_collision=prefer_convex_collision,
     )
 
     spec = mujoco.MjSpec.from_string(prepared_xml)
-    spec.option.timestep = 0.005
+    spec.option.timestep = float(timestep)
+    spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
 
     if add_floor:
         spec.worldbody.add_light(pos=[0.0, 0.0, 3.0], dir=[0.0, 0.0, -1.0])
@@ -141,6 +193,8 @@ def load_urdf_to_mujoco(
     for joint in spec.joints:
         if joint.type == mujoco.mjtJoint.mjJNT_FREE:
             continue
+        if joint_armature > 0.0:
+            joint.armature = float(joint_armature)
         jname = str(joint.name)
         joint_names.append(jname)
         if add_position_actuators:
@@ -170,12 +224,23 @@ def load_urdf_to_mujoco(
     # Also add a default overview camera for quick rendering
     spec.worldbody.add_camera(
         name="urdf_overview_cam",
-        pos=[0.95, -0.95, 0.75],
+        pos=list(overview_camera_pos),
         xyaxes=[0.707, 0.707, 0.0, -0.35, 0.35, 0.866],
         fovy=52.0,
     )
 
     model = spec.compile()
+    if joint_damping > 0.0 and model.dof_damping.size > 0:
+        model.dof_damping[:] = np.maximum(model.dof_damping, float(joint_damping))
+    if disable_self_collision and model.ngeom > 0:
+        # Robot geoms collide with world/objects (bit 2) but never self-collide (bit 1)
+        floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "urdf_floor")
+        model.geom_contype[:] = 1
+        model.geom_conaffinity[:] = 2
+        if floor_id >= 0:
+            model.geom_contype[floor_id] = 2
+            model.geom_conaffinity[floor_id] = 1
+
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
 

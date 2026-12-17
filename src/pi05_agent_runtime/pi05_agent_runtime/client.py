@@ -107,3 +107,27 @@ class RemoteRuntimeClient:
                 return bool(isinstance(data, dict) and data.get("ok"))
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
             return False
+
+    def push_telemetry_event(
+        self,
+        *,
+        kind: str,
+        summary: str,
+        payload: dict[str, Any] | None = None,
+    ) -> bool:
+        """Push a live conformal/RUA event to the server's ``/dashboard`` telemetry feed."""
+        body = json.dumps(
+            {"kind": kind, "summary": summary, "payload": payload or {}}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self._base_url}/v1/telemetry/event",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return bool(isinstance(data, dict) and data.get("ok"))
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError):
+            return False

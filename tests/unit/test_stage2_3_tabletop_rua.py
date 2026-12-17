@@ -555,3 +555,88 @@ def test_lerobot_backend_pi05_detection_and_pre_post_processor_pipeline() -> Non
     probe = LeRobotVLAPolicyBackend(model_id="lerobot/pi05_libero_finetuned", policy_type="auto")
     with pytest.raises(ImportError, match="policy_type='pi05'"):
         probe._resolve_policy_class()
+
+
+def test_runtime_server_dashboard_and_telemetry_endpoints() -> None:
+    import urllib.request
+
+    from pi05_agent_runtime import RecoveryDistillRequest, ResidualFeedbackRequest
+
+    server = RuntimeInferenceServer(
+        host="127.0.0.1",
+        port=0,
+        backend=StubVLAPolicyBackend(action_horizon=4, base_noise_std=0.01),
+        residual_adapter=ResidualActionAdapter(action_dim=7, max_delta_norm=0.5, ramp_samples=1),
+    )
+    url = server.start_background()
+    try:
+        with urllib.request.urlopen(f"{url}/dashboard", timeout=3.0) as resp:
+            html = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert "Runtime Guardrail" in html and "/v1/telemetry/state" in html
+
+        client = RemoteRuntimeClient(url, timeout_s=3.0)
+        act_resp = client.predict_vla_action(
+            VLAActionRequest(instruction="pick up black bowl", proprioception=(0.0, 0.0, 0.8))
+        )
+        assert act_resp.ok is True
+        assert client.distill_recovery(
+            RecoveryDistillRequest(
+                context_key="pick up black bowl",
+                feature=(0.0, 0.0, 0.8),
+                action_delta=(0.1, -0.1, 0.0, 0.0, 0.0, 0.0, 0.0),
+            )
+        ) is not None
+        assert client.report_residual_feedback(
+            ResidualFeedbackRequest(context_key="pick up black bowl", improved=False)
+        ) is not None
+        assert client.push_telemetry_event(
+            kind="RUA_TOOL",
+            summary="distill_dynamics_adapter committed",
+            payload={"conformal_score": 2.3, "threshold": 1.0, "attribution": "CONTACT_OR_PROPRIO_FAULT"},
+        )
+
+        with urllib.request.urlopen(f"{url}/v1/telemetry/state", timeout=3.0) as resp:
+            snap = json.loads(resp.read().decode("utf-8"))
+            assert snap["stats"]["total_requests"] == 1
+            assert snap["stats"]["total_distills"] == 1
+            assert snap["stats"]["total_rollbacks"] == 1
+            assert snap["stats"]["latest_score"] == 2.3
+            assert snap["stats"]["latest_attribution"] == "CONTACT_OR_PROPRIO_FAULT"
+            assert len(snap["events"]) >= 3
+    finally:
+        server.stop()
+
+
+def test_urdf_loader_dexterous_stability_options_and_convex_substitution(tmp_path: Path) -> None:
+    from pi05_agent_sim.urdf_loader import (
+        load_urdf_to_mujoco,
+        preprocess_urdf_xml,
+        sample_arm_urdf_path,
+    )
+
+    mesh_dir = tmp_path / "meshes"
+    mesh_dir.mkdir()
+    # Write a minimal valid 1-triangle binary STL (80B header + 4B count + 50B facet = 134B)
+    bin_stl = b"\x00" * 80 + (1).to_bytes(4, "little") + b"\x00" * 50
+    (mesh_dir / "finger.STL").write_bytes(bin_stl)
+    (mesh_dir / "finger.STL.convex.stl").write_bytes(bin_stl)
+    raw = (
+        '<robot name="hand"><link name="l0">'
+        '<visual><geometry><mesh filename="meshes/finger.STL"/></geometry></visual>'
+        '<collision><geometry><mesh filename="meshes/finger.STL"/></geometry></collision>'
+        "</link></robot>"
+    )
+    out = preprocess_urdf_xml(raw, mesh_dir=tmp_path, prefer_convex_collision=True)
+    assert '<visual><geometry><mesh filename="meshes/finger.STL"/></geometry></visual>' in out
+    assert 'filename="meshes/finger.STL.convex.stl"' in out
+
+    robot = load_urdf_to_mujoco(
+        sample_arm_urdf_path(),
+        timestep=0.002,
+        joint_armature=0.005,
+        joint_damping=0.15,
+        disable_self_collision=True,
+    )
+    robot.step(30)
+    assert bool(np.isfinite(robot.data.qpos).all())

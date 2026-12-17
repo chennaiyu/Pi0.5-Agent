@@ -122,7 +122,10 @@ def main() -> int:
         f"(backend={args.backend}, model={backend.metadata.model_name}, "
         f"visual_encoder={args.visual_encoder})"
     )
-    print("Endpoints: GET /health | POST /v1/vla/act | POST /v1/vla/distill | POST /v1/vla/feedback")
+    print(
+        "Endpoints: GET /dashboard | GET /health | GET /v1/telemetry/state | "
+        "POST /v1/vla/act | POST /v1/vla/distill | POST /v1/vla/feedback"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

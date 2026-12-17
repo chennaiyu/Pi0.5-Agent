@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from .dashboard import TelemetryStore, render_dashboard_html
 from .protocol import (
     ModelMetadata,
     RecoveryDistillRequest,
@@ -698,8 +699,13 @@ class RuntimeInferenceServer:
             action_dim=self._backend.metadata.action_dim
         )
         self._visual_drift = visual_drift_estimator or VisualDriftEstimator()
+        self._telemetry = TelemetryStore()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
+
+    @property
+    def telemetry(self) -> TelemetryStore:
+        return self._telemetry
 
     @property
     def residual_adapter(self) -> ResidualActionAdapter:
@@ -749,6 +755,7 @@ class RuntimeInferenceServer:
         backend = self._backend
         residual = self._residual
         visual_drift = self._visual_drift
+        telemetry = self._telemetry
 
         class _Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -762,6 +769,21 @@ class RuntimeInferenceServer:
                         },
                     )
                     return
+                if self.path in {"/", "/dashboard"}:
+                    html = render_dashboard_html().encode("utf-8")
+                    self.send_response(int(HTTPStatus.OK))
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+                    return
+                if self.path == "/v1/telemetry/state":
+                    snap = telemetry.snapshot(
+                        model_meta=backend.metadata.to_dict(),
+                        residual_demos=residual.demo_count(),
+                    )
+                    self._send_json(HTTPStatus.OK, snap)
+                    return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
 
             def do_POST(self) -> None:
@@ -770,6 +792,7 @@ class RuntimeInferenceServer:
                     "/v1/vla/distill",
                     "/v1/vla/feedback",
                     "/v1/vla/reset",
+                    "/v1/telemetry/event",
                 }:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown route: {self.path}"})
                     return
@@ -779,6 +802,17 @@ class RuntimeInferenceServer:
                     body = json.loads(raw) if raw else {}
                     if not isinstance(body, dict):
                         raise TypeError("request body must be a JSON object")
+
+                    if self.path == "/v1/telemetry/event":
+                        telemetry.record_event(
+                            kind=str(body.get("kind", "INFO")),
+                            summary=str(body.get("summary", "")),
+                            payload=body.get("payload")
+                            if isinstance(body.get("payload"), dict)
+                            else None,
+                        )
+                        self._send_json(HTTPStatus.OK, {"ok": True})
+                        return
 
                     if self.path == "/v1/vla/reset":
                         visual_drift.reset()
@@ -791,6 +825,10 @@ class RuntimeInferenceServer:
                             residual._scales.clear()
                             residual._prototypes.clear()
                             residual._trust.clear()
+                        telemetry.record_event(
+                            kind="RESET",
+                            summary=f"Episode reset (clear_residual={bool(body.get('clear_residual'))})",
+                        )
                         self._send_json(HTTPStatus.OK, {"ok": True})
                         return
 
@@ -805,15 +843,25 @@ class RuntimeInferenceServer:
                                 action_scale=dreq.action_scale,
                             )
                         )
+                        gate_b = residual.gate_beta(dreq.context_key, dreq.context_embedding)
+                        telemetry.record_event(
+                            kind="DISTILL",
+                            summary=(
+                                f"Distilled affine residual for '{dreq.context_key[:40]}' "
+                                f"(beta={gate_b:.2f}, demos={count})"
+                            ),
+                            payload={
+                                "delta": list(dreq.action_delta[:3]),
+                                "scale": list(dreq.action_scale[:3]) if dreq.action_scale else [1.0, 1.0, 1.0],
+                            },
+                        )
                         self._send_json(
                             HTTPStatus.OK,
                             {
                                 "ok": True,
                                 "context_key": dreq.context_key,
                                 "demo_count": count,
-                                "gate_beta": residual.gate_beta(
-                                    dreq.context_key, dreq.context_embedding
-                                ),
+                                "gate_beta": gate_b,
                             },
                         )
                         return
@@ -825,15 +873,21 @@ class RuntimeInferenceServer:
                             improved=freq.improved,
                             context_embedding=freq.context_embedding,
                         )
+                        gate_b = residual.gate_beta(freq.context_key, freq.context_embedding)
+                        telemetry.record_event(
+                            kind="INFO" if freq.improved else "ROLLBACK",
+                            summary=(
+                                f"Residual feedback improved={freq.improved} "
+                                f"(trust={trust:.2f}, beta={gate_b:.2f})"
+                            ),
+                        )
                         self._send_json(
                             HTTPStatus.OK,
                             {
                                 "ok": True,
                                 "context_key": freq.context_key,
                                 "trust": trust,
-                                "gate_beta": residual.gate_beta(
-                                    freq.context_key, freq.context_embedding
-                                ),
+                                "gate_beta": gate_b,
                             },
                         )
                         return
@@ -851,6 +905,8 @@ class RuntimeInferenceServer:
                         feat = req.proprioception or (req.target_pose_map or ())
                         beta = residual.gate_beta(req.instruction, req.context_embedding)
                         chunk = resp.action_chunk
+                        delta_list: list[float] | None = None
+                        scale_list: list[float] | None = None
                         if beta > 0.0:
                             delta_vec = residual.predict_delta(
                                 req.instruction, feat, req.context_embedding
@@ -864,9 +920,11 @@ class RuntimeInferenceServer:
                                 resp.action_chunk,
                                 req.context_embedding,
                             )
+                            delta_list = list(delta_vec)
+                            scale_list = list(scale_vec)
                             meta["residual_beta"] = beta
-                            meta["residual_delta"] = list(delta_vec)
-                            meta["residual_scale"] = list(scale_vec)
+                            meta["residual_delta"] = delta_list
+                            meta["residual_scale"] = scale_list
 
                         resp = VLAActionResponse(
                             ok=True,
@@ -877,6 +935,16 @@ class RuntimeInferenceServer:
                             latency_ms=resp.latency_ms,
                             metadata=meta,
                             error=resp.error,
+                        )
+                        telemetry.record_inference(
+                            instruction=req.instruction,
+                            latency_ms=resp.latency_ms,
+                            action_variance=resp.action_variance,
+                            visual_drift=live_drift,
+                            image_b64=req.image_b64,
+                            residual_beta=beta,
+                            residual_delta=delta_list,
+                            residual_scale=scale_list,
                         )
                     status = HTTPStatus.OK if resp.ok else HTTPStatus.BAD_REQUEST
                     self._send_json(status, resp.to_dict())

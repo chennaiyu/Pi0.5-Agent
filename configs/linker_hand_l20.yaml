@@ -1,0 +1,73 @@
+# Linker Hand L20 Dexterous Hand Configuration Profile for Pi0.5-Agent / MuJoCo
+# Tested against local urdf/linker_hand_l20_{6,8}_{left,right}.urdf
+
+robot:
+  name: linker_hand_l20_8_right
+  urdf_path: urdf/linker_hand_l20_8_right.urdf
+  package_paths:
+    # Required by linker_hand_l20_8_left.urdf (package://linker_hand_pybullet/urdf/meshes/...)
+    linker_hand_pybullet: "."
+  movable_dof: 21
+
+mujoco_stability:
+  # Dexterous finger links weigh as little as 0.86g (inertia ~2.5e-8 kg*m^2) and have
+  # ~30 initial STL self-collisions at q=0. These settings keep qacc < 1e-3 cleanly:
+  timestep: 0.002
+  integrator: implicitfast
+  default_kp: 2.0
+  joint_armature: 0.005
+  joint_damping: 0.15
+  disable_self_collision: true
+  # Note: bundled *.convex.stl files are ASCII STL (PyBullet format), which MuJoCo rejects;
+  # urdf_loader automatically verifies binary STL headers and falls back cleanly to *.STL.
+  prefer_convex_collision: true
+  add_floor: false
+  overview_camera_pos: [0.22, -0.22, 0.16]
+
+# Mapping 1D VLA discrete gripper command [-1 open, +1 close] to 21-DoF power-grasp synergies
+# (attach to a 6/7-DoF arm + Linker Hand L20 wrist mount to run frozen 7-DoF VLA policies!)
+grasp_synergies:
+  open:
+    thumb_joint0: 0.0
+    thumb_joint1: 0.0
+    thumb_joint2: 0.0
+    thumb_joint3: 0.0
+    thumb_joint4: 0.0
+    index_joint0: 0.0
+    index_joint1: 0.0
+    index_joint2: 0.0
+    index_joint3: 0.0
+    middle_joint0: 0.0
+    middle_joint1: 0.0
+    middle_joint2: 0.0
+    middle_joint3: 0.0
+    ring_joint0: 0.0
+    ring_joint1: 0.0
+    ring_joint2: 0.0
+    ring_joint3: 0.0
+    little_joint0: 0.0
+    little_joint1: 0.0
+    little_joint2: 0.0
+    little_joint3: 0.0
+  power_grasp:
+    thumb_joint0: 0.65
+    thumb_joint1: 0.45
+    thumb_joint2: 0.55
+    thumb_joint3: 0.45
+    thumb_joint4: 0.35
+    index_joint0: 0.0
+    index_joint1: 0.85
+    index_joint2: 0.80
+    index_joint3: 0.65
+    middle_joint0: 0.0
+    middle_joint1: 0.85
+    middle_joint2: 0.80
+    middle_joint3: 0.65
+    ring_joint0: 0.0
+    ring_joint1: 0.85
+    ring_joint2: 0.80
+    ring_joint3: 0.65
+    little_joint0: 0.0
+    little_joint1: 0.85
+    little_joint2: 0.80
+    little_joint3: 0.65

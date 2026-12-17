@@ -871,6 +871,20 @@ def run_single_episode(
             ),
         )
         rua_res = agent.recover(ctx)
+        client.push_telemetry_event(
+            kind="RUA_TOOL" if rua_res.tool_calls_used > 0 else "INTERRUPT",
+            summary=(
+                f"t={step_idx} {dec.attribution.value} (S={dec.score:.2f}>{dec.threshold:.2f}) "
+                f"-> {rua_res.detail}"
+            ),
+            payload={
+                "conformal_score": dec.score,
+                "threshold": dec.threshold,
+                "attribution": dec.attribution.value,
+                "instruction": rua_res.updated_instruction or cur_instr,
+                "tool_calls": rua_res.tool_calls_used,
+            },
+        )
         state["vlm_calls"] = int(state["vlm_calls"]) + max(  # type: ignore[call-overload]
             rua_res.vlm_calls,
             1 if dec.recommended_recovery is RecoveryAction.ACTIVE_VIEWPOINT_OR_VLM else 0,

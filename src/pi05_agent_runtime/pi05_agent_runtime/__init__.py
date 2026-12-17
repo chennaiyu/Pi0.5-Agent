@@ -7,6 +7,7 @@ from .closed_loop import (
     DualSystemClosedLoopController,
     RecoveryOutcome,
 )
+from .dashboard import TelemetryStore, render_dashboard_html
 from .protocol import (
     ModelMetadata,
     RecoveryDistillRequest,
@@ -46,10 +47,12 @@ __all__ = [
     "RuntimeInferenceServer",
     "SpatialPatchVisualEncoder",
     "StubVLAPolicyBackend",
+    "TelemetryStore",
     "VLAActionRequest",
     "VLAActionResponse",
     "VLAPolicyBackend",
     "VisualDriftEstimator",
     "VisualFeatureEncoder",
     "encode_context_text",
+    "render_dashboard_html",
 ]

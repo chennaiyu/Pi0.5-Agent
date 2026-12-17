@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    env:
+      MUJOCO_GL: osmesa
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install headless MuJoCo GL runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libosmesa6 libgl1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install mujoco numpy PyYAML imageio imageio-ffmpeg Pillow pytest ruff mypy types-PyYAML
+
+      - name: Lint with ruff
+        run: ruff check src tests scripts
+
+      - name: Type-check with mypy (strict)
+        run: mypy
+
+      - name: Run unit tests
+        run: pytest -v
+
+      - name: End-to-end CPU dry-run (all baselines)
+        run: |
+          python scripts/run_libero_dual_system.py \
+            --dry-run \
+            --tasks 2 \
+            --cal-init-states 3 \
+            --test-init-start 5 \
+            --eval-episodes-per-task 2 \
+            --max-steps 18 \
+            --perturbations "none,action_bias,gain_drop,mujoco_torque_cap,language_paraphrase" \
+            --all-paper-baselines \
+            --output-dir /tmp/ci_dryrun_results
